@@ -25,6 +25,11 @@ class User(Base):
             "email",
             name="uq_users_clinic_email",
         ),
+        UniqueConstraint(
+            "clinic_id",
+            "id",
+            name="uq_users_clinic_id_id",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

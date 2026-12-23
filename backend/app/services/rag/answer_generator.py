@@ -9,6 +9,8 @@ from app.services.rag.retriever import (
 )
 
 import re
+import logging
+logger = logging.getLogger(__name__)
 
 def build_context(documents) -> str:
     """
@@ -195,9 +197,32 @@ def create_answer_chain():
                 For example, if cosmetic surgery is not mentioned,
                 do not claim the clinic does not offer it.
 
-                5. Do not make definitive insurance acceptance claims.
-                Explain that acceptance requires verification by
-                authorized clinic administration when applicable.
+               5. INSURANCE-SPECIFIC GROUNDING:
+
+                When answering questions about dental insurance:
+
+                - Explain that SmileCare accepts insurance plans only
+                    when the required verification has been completed.
+
+                - Explicitly distinguish between:
+                    a. Verification of the patient's insurance coverage.
+                    b. Verification of the clinic's participation in the
+                        patient's insurance plan.
+                    c. Verification that the requested dental service is
+                        covered by the patient's plan.
+
+                - Do not treat verification of one condition as proof
+                    that the other conditions have been satisfied.
+
+                - Explain that insurance acceptance must not be assumed
+                    based only on the insurance provider's name.
+
+                - If the supplied context contains these conditions,
+                    preserve them in the answer.
+
+                - Never claim that a particular patient's insurance
+                    has been accepted or that treatment is covered unless
+                    the supplied context explicitly establishes that fact.
 
                 6. Do not introduce additional conditions, processing times,
                 exceptions, or qualifications unless explicitly supported
@@ -267,7 +292,6 @@ def create_answer_chain():
 
     return prompt | llm | StrOutputParser()
 
-
 def generate_policy_answer(question: str, k: int = 3) -> dict:
     if not question or not question.strip():
         raise ValueError("Question cannot be empty.")
@@ -298,15 +322,51 @@ def generate_policy_answer(question: str, k: int = 3) -> dict:
     # Step 4: Build context
     context = build_context(documents)
 
-    # Step 5: Generate grounded answer
-    answer_chain = create_answer_chain()
+    # Step 5: Generate grounded answer with failure handling
+    try:
+        answer_chain = create_answer_chain()
 
-    answer = answer_chain.invoke({
-        "question": question.strip(),
-        "context": context,
-    })
+        answer = answer_chain.invoke({
+            "question": question.strip(),
+            "context": context,
+        })
 
-    # Step 6: Validate citations
+    except Exception:
+        logger.exception(
+            "Policy answer generation failed. "
+            "Question processing could not be completed."
+        )
+
+        return {
+            "answer": (
+                "I'm temporarily unable to generate an answer "
+                "from the clinic policies. "
+                "Please try again shortly or contact clinic "
+                "administration for assistance."
+            ),
+            "sources": [],
+            "generation_status": "failed",
+        }
+
+    # Step 6: Reject empty model responses
+    if not isinstance(answer, str) or not answer.strip():
+        logger.warning(
+            "Policy answer generation returned an empty response."
+        )
+
+        return {
+            "answer": (
+                "I couldn't generate an answer from the available "
+                "clinic policies. Please try again shortly or "
+                "contact clinic administration for assistance."
+            ),
+            "sources": [],
+            "generation_status": "empty_response",
+        }
+
+    answer = answer.strip()
+
+    # Step 7: Validate citations
     citation_result = validate_citations(
         answer=answer,
         documents=documents,
@@ -320,6 +380,7 @@ def generate_policy_answer(question: str, k: int = 3) -> dict:
                 "Please contact clinic administration for assistance."
             ),
             "sources": [],
+            "generation_status": "citation_validation_failed",
             "citation_validation": {
                 "is_valid": False,
                 "valid_citations": sorted(
@@ -328,11 +389,13 @@ def generate_policy_answer(question: str, k: int = 3) -> dict:
                 "invalid_citations": sorted(
                     citation_result["invalid_citations"]
                 ),
-                "malformed_citations": citation_result["malformed_citations"],
+                "malformed_citations": citation_result[
+                    "malformed_citations"
+                ],
             },
         }
 
-    # Step 7: Return only validated cited sources
+    # Step 8: Return only validated cited sources
     sources = []
 
     for document_id, page_number in sorted(
@@ -354,13 +417,15 @@ def generate_policy_answer(question: str, k: int = 3) -> dict:
         })
 
     return {
-        "answer": answer.strip(),
+        "answer": answer,
         "sources": sources,
+        "generation_status": "success",
         "citation_validation": {
             "is_valid": True,
             "valid_citations": sorted(
                 citation_result["valid_citations"]
             ),
             "invalid_citations": [],
+            "malformed_citations": [],
         },
     }

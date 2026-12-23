@@ -1,13 +1,100 @@
 
+from contextlib import asynccontextmanager, AsyncExitStack
+import sys
+from pathlib import Path
+from fastmcp.client.transports import StdioTransport
+
 from fastapi import FastAPI
+from psycopg_pool import ConnectionPool
+from langgraph.checkpoint.postgres import PostgresSaver
+from fastmcp import Client
 
 from app.core.config import settings
+from app.agent.graph import build_receptionist_graph
+from app.api.v1.auth import router as auth_router
+from app.api.v1.appointments import router as appointments_router
+from app.api.v1.chat import router as chat_router
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    database_url = settings.DATABASE_URL.replace(
+        "postgresql+psycopg://",
+        "postgresql://",
+        1,
+    )
+
+    pool = ConnectionPool(
+        conninfo=database_url,
+        min_size=1,
+        max_size=10,
+        kwargs={"autocommit": True},
+        open=False,
+    )
+
+    async with AsyncExitStack() as exit_stack:
+        try:
+            # Start PostgreSQL connection pool.
+            pool.open(wait=True)
+
+            # Initialize persistent LangGraph checkpointing.
+            checkpointer = PostgresSaver(pool)
+            checkpointer.setup()
+
+            app.state.receptionist_graph = build_receptionist_graph(
+                checkpointer=checkpointer
+            )
+            app.state.checkpointer = checkpointer
+
+            # Start MCP server as a managed subprocess.
+            backend_dir = Path(__file__).resolve().parents[1]
+
+            mcp_transport = StdioTransport(
+                command=sys.executable,
+                args=["-m", "app.mcp_server.server"],
+                cwd=str(backend_dir),
+            )
+
+            mcp_client = await exit_stack.enter_async_context(
+                Client(mcp_transport)
+            )
+
+            # Discover registered MCP tools.
+            mcp_tools = await mcp_client.list_tools()
+
+            app.state.mcp_client = mcp_client
+            app.state.mcp_tools = mcp_tools
+
+            print(
+                f"MCP connected. Discovered {len(mcp_tools)} tools."
+            )
+
+            yield
+
+        finally:
+            pool.close()
+
 
 app = FastAPI(
     title=settings.APP_NAME,
     description="AI-powered dental clinic receptionist and appointment management system",
     version=settings.APP_VERSION,
+    lifespan=lifespan,
 )
+
+
+app.include_router(
+    auth_router,
+    prefix="/api/v1",
+)
+
+app.include_router(
+    appointments_router,
+    prefix="/api/v1",
+)
+
+app.include_router(chat_router, prefix="/api/v1")
+
 
 
 @app.get("/")

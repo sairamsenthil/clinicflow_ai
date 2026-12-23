@@ -11,3 +11,10 @@ pymupdf
 httpx
 pytest
 pytest-asyncio
+pwdlib[argon2]
+PyJWT
+email-validator
+langgraph
+langchain-ollama
+langchain-mcp-adapters
+fastmcp

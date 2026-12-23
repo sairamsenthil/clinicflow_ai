@@ -1,7 +1,5 @@
-
 from langchain_chroma import Chroma
 from langchain_ollama import OllamaEmbeddings
-
 from app.core.config import settings
 from app.services.rag.chunker import create_document_chunks
 

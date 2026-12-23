@@ -1,5 +1,6 @@
 
 from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,8 +13,19 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
     LOG_LEVEL: str = "INFO"
 
-    # Database
+   # Database
     DATABASE_URL: str = ""
+    TEST_DATABASE_URL: str = ""
+    PROD_DATABASE_URL: str = ""
+
+    # Alembic migration target: dev, test, or prod
+    ALEMBIC_DB_TARGET: str = ""
+
+    # Authentication / JWT
+    JWT_SECRET_KEY: str
+    JWT_ALGORITHM: str = "HS256"
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    JWT_ISSUER: str = "clinicflow-ai"
 
     # Local AI inference
     OLLAMA_BASE_URL: str = "http://localhost:11434"

@@ -1,3 +1,4 @@
+
 import uuid
 
 from sqlalchemy import String, ForeignKey, UniqueConstraint
@@ -15,6 +16,11 @@ class Specialisation(Base):
             "clinic_id",
             "name",
             name="uq_specialisations_clinic_name",
+        ),
+        UniqueConstraint(
+            "clinic_id",
+            "id",
+            name="uq_specialisations_clinic_id_id",
         ),
     )
 

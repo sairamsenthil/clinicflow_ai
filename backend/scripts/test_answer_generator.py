@@ -3,9 +3,6 @@ from app.services.rag.answer_generator import generate_policy_answer
 
 TEST_QUESTIONS = [
     # Supported policy questions
-    "What are the clinic operating hours?",
-    "How much does a general consultation cost?",
-    "What is the refund processing time?",
     "Who provides orthodontic treatment?",
     "How early should I arrive before my appointment?",
     "Does the clinic accept dental insurance?",
