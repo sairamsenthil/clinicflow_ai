@@ -27,6 +27,11 @@ class AppointmentCreate(BaseModel):
         return self
 
 
+from pydantic import BaseModel, ConfigDict
+from datetime import datetime
+from uuid import UUID
+
+
 class AppointmentResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -38,6 +43,14 @@ class AppointmentResponse(BaseModel):
     end_at: datetime
     status: str
     created_at: datetime
+
+    doctor_name: str | None = None
+    doctor_qualification: str | None = None
+    specialisation_name: str | None = None
+    clinic_name: str | None = None
+    clinic_address: str | None = None
+    clinic_phone: str | None = None
+    clinic_email: str | None = None
 
 class AvailabilitySlotResponse(BaseModel):
     start_at: datetime

@@ -4,6 +4,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from uuid import UUID
 import hashlib
 import json
+from sqlalchemy import select
+from app.models.clinic.doctor import Doctor
+from app.models.clinic.clinic import Clinic
+from app.models.clinic.specialisation import Specialisation
 
 from sqlalchemy.dialects.postgresql import insert
 
@@ -256,9 +260,10 @@ def create_appointment(
 def get_my_appointments(
     db: Session,
     current_user: User,
-) -> list[Appointment]:
+) -> list[dict]:
     """
-    Retrieve appointments belonging only to the authenticated patient.
+    Retrieve patient appointments with doctor, specialisation,
+    and clinic details.
     """
 
     if current_user.role != "patient":
@@ -273,16 +278,64 @@ def get_my_appointments(
             detail="Your account is inactive.",
         )
 
-    appointments = db.scalars(
-        select(Appointment)
+    statement = (
+        select(
+            Appointment,
+            Doctor.full_name.label("doctor_name"),
+            Doctor.qualification.label("doctor_qualification"),
+            Specialisation.name.label("specialisation_name"),
+            Clinic.name.label("clinic_name"),
+            Clinic.address.label("clinic_address"),
+            Clinic.phone.label("clinic_phone"),
+            Clinic.email.label("clinic_email"),
+        )
+        .join(
+            Doctor,
+            (Doctor.id == Appointment.doctor_id)
+            & (Doctor.clinic_id == Appointment.clinic_id),
+        )
+        .join(
+            Specialisation,
+            (Specialisation.id == Doctor.specialisation_id)
+            & (Specialisation.clinic_id == Doctor.clinic_id),
+        )
+        .join(
+            Clinic,
+            Clinic.id == Appointment.clinic_id,
+        )
         .where(
             Appointment.clinic_id == current_user.clinic_id,
             Appointment.patient_id == current_user.id,
         )
         .order_by(Appointment.start_at.desc())
-    ).all()
+    )
 
-    return list(appointments)
+    results = db.execute(statement).all()
+
+    appointments = []
+
+    for row in results:
+        appointment = row[0]
+
+        appointments.append({
+            "id": appointment.id,
+            "clinic_id": appointment.clinic_id,
+            "patient_id": appointment.patient_id,
+            "doctor_id": appointment.doctor_id,
+            "start_at": appointment.start_at,
+            "end_at": appointment.end_at,
+            "status": appointment.status,
+            "created_at": appointment.created_at,
+            "doctor_name": row.doctor_name,
+            "doctor_qualification": row.doctor_qualification,
+            "specialisation_name": row.specialisation_name,
+            "clinic_name": row.clinic_name,
+            "clinic_address": row.clinic_address,
+            "clinic_phone": row.clinic_phone,
+            "clinic_email": row.clinic_email,
+        })
+    
+    return appointments
 
 
 def cancel_appointment(

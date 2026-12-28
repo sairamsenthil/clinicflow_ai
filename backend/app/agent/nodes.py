@@ -1,7 +1,9 @@
  
-from uuid import UUID
-from datetime import date, datetime, timedelta
+from uuid import UUID, uuid4
+from datetime import date, datetime, timedelta, timezone
+import logging
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
@@ -14,6 +16,7 @@ from langgraph.runtime import Runtime
 
 from app.core.config import settings
 from app.db.session import SessionLocal
+from app.models.clinic.clinic import Clinic
 from app.models.users.user import User
 
 from app.agent.state import (
@@ -50,6 +53,8 @@ from app.services.appointments.availability_service import (
 
 from app.services.rag.answer_generator import generate_policy_answer
 
+logger = logging.getLogger(__name__)
+
 Intent = Literal[
     "policy_question",
     "clinic_information",
@@ -63,6 +68,7 @@ Intent = Literal[
 ]
 
 
+
 class IntentClassification(BaseModel):
     intent: Intent = Field(
         description="The patient's primary request category."
@@ -70,29 +76,50 @@ class IntentClassification(BaseModel):
 
     specialisation_name: str | None = Field(
         default=None,
-        description=(
-            "The medical or dental specialisation explicitly "
-            "requested by the patient. Return the specialisation "
-            "name, or null if none is mentioned."
-        ),
+        description="Explicitly requested dental specialisation, or null."
     )
 
     doctor_name: str | None = Field(
         default=None,
+        description="Full doctor name explicitly mentioned, or null."
+    )
+
+    appointment_date: str | None = Field(
+        default=None,
         description=(
-            "The doctor's name explicitly requested by the patient. "
-            "Return the full name, or null if none is mentioned."
+            "Requested appointment date in YYYY-MM-DD format. "
+            "Extract the date even when no exact time is provided. "
+            "Return null if no date is mentioned."
+        ),
+    )
+
+    preferred_time_start: str | None = Field(
+        default=None,
+        description=(
+            "Beginning of the requested time window in HH:MM format. "
+            "For afternoon, use 13:00. For morning, use 09:00. "
+            "Return null if no time preference is provided."
+        ),
+    )
+
+    preferred_time_end: str | None = Field(
+        default=None,
+        description=(
+            "End of the requested time window in HH:MM format. "
+            "For afternoon, use 17:00. For morning, use 12:00. "
+            "Return null if no time preference is provided."
         ),
     )
 
     appointment_start_at: str | None = Field(
-    default=None,
-    description=(
-        "Requested appointment start datetime in ISO 8601 format "
-        "with Asia/Kolkata timezone offset (+05:30). "
-        "Return null if no date or time is provided."
-    ),
+        default=None,
+        description=(
+            "Exact requested appointment start datetime in ISO 8601 "
+            "format with Asia/Kolkata timezone (+05:30). "
+            "Return null when the patient has not specified an exact time."
+        ),
     )
+
 
 def get_llm():
     return ChatOllama(
@@ -101,79 +128,185 @@ def get_llm():
         temperature=0,
     )
 
+ 
+
 def classify_intent(state: ReceptionistState) -> dict:
     """
-    Identify patient intent and extract doctor search details.
+    Identify patient intent and extract appointment details.
+    Preserve previously collected information across follow-up messages.
     """
 
     workflow_action = state.get("workflow_action")
 
-    if workflow_action == "start_booking":
-        return {
-            "intent": "book_appointment",
-            "error": None,
-        }
+    # Handle a patient's selection from previously displayed slots.
+    existing_tool_result = state.get("tool_result") or {}
+    available_slots = existing_tool_result.get("available_slots") or []
 
-    if workflow_action == "start_cancellation":
-        return {
-            "intent": "cancel_appointment",
-            "error": None,
-        }
+    latest_message = state.get("user_message", "").strip()
 
-    llm = get_llm().with_structured_output(IntentClassification)
+    if available_slots:
+        selected_slot = None
+
+        # Handle numbered selection: 1, 2, 3, etc.
+        if latest_message.isdigit():
+            selected_index = int(latest_message) - 1
+
+            if 0 <= selected_index < len(available_slots):
+                selected_slot = available_slots[selected_index]
+
+        # Handle selection by exact displayed start time.
+        if selected_slot is None:
+            normalized_message = latest_message.upper().replace(".", "").strip()
+
+            for slot in available_slots:
+                slot_start = datetime.fromisoformat(slot["start_at"])
+
+                possible_times = {
+                    slot_start.strftime("%I:%M %p").upper(),
+                    slot_start.strftime("%H:%M"),
+                }
+
+                if normalized_message in possible_times:
+                    selected_slot = slot
+                    break
+
+        if selected_slot is not None:
+            return {
+                "intent": "book_appointment",
+                "doctor_name": state.get("doctor_name"),
+                "specialisation_name": state.get("specialisation_name"),
+                "appointment_date": state.get("appointment_date"),
+                "preferred_time_start": state.get("preferred_time_start"),
+                "preferred_time_end": state.get("preferred_time_end"),
+                "appointment_start_at": selected_slot["start_at"],
+                "error": None,
+            }
+
+    llm = get_llm().with_structured_output(IntentClassification) 
 
     classification_prompt = f"""
-    Classify the patient's message into exactly one intent.
+    Classify the patient's latest message into exactly one intent.
 
     Available intents:
-    - policy_question: clinic timings, fees, insurance, refunds, policies
-    - clinic_information: clinic address, phone number, email,
-      available specialisations, or clinic holidays
-    - find_doctor: finding a doctor or specialisation
-    - check_availability: checking available appointment dates or slots
-    - book_appointment: requesting a new appointment
-    - reschedule_appointment: changing an existing appointment
-    - cancel_appointment: cancelling an existing appointment
-    - general_query: greetings or general conversation
-    - unknown: unclear or unsupported request
-    - Extract appointment_start_at when the patient requests a booking.
-    - Use ISO 8601 format with the Asia/Kolkata timezone offset (+05:30).
-    - Use the current date as the reference for relative dates.
-    - Return null if the patient has not provided a date and time.
-    - Never invent an appointment date or time.
+    - policy_question
+    - clinic_information
+    - find_doctor
+    - check_availability
+    - book_appointment
+    - reschedule_appointment
+    - cancel_appointment
+    - general_query
+    - unknown
 
-    Also extract:
-    - specialisation_name: The exact specialisation mentioned.
-    - doctor_name: The doctor's name mentioned.
+    Extract:
+    - specialisation_name
+    - doctor_name
+    - appointment_date (YYYY-MM-DD)
+    - preferred_time_start (HH:MM)
+    - preferred_time_end (HH:MM)
+    - appointment_start_at (ISO 8601 with +05:30)
 
-    Important:
-    - Extract specialisation even when the intent is book_appointment.
-    - Extract doctor name if explicitly mentioned.
-    - Do not invent a specialisation or doctor name.
-    - Return null when either value is not mentioned.
+    Rules:
+    1. Never invent doctor names or specialisations.
+    2. Extract only information explicitly provided or clearly
+       implied by standard time expressions.
+    3. If the patient says afternoon, use 13:00 to 17:00.
+    4. If the patient says morning, use 09:00 to 12:00.
+    5. If the patient says evening, use 17:00 to 18:00.
+    6. If the patient provides a date without a time, extract
+       appointment_date and leave time fields null.
+    7. If the patient provides an exact time, extract
+       appointment_start_at.
+    8. Convert dates to YYYY-MM-DD.
+    9. Convert times to 24-hour HH:MM.
+    10. Never replace a previously collected value with null.
+    11. If the latest message only provides a time preference,
+        preserve the previously collected date and doctor.
+    12. Use Asia/Kolkata timezone (+05:30) for exact datetimes.
 
-    Patient message:
+    Previous booking information:
+    Doctor: {state.get("doctor_name")}
+    Specialisation: {state.get("specialisation_name")}
+    Date: {state.get("appointment_date")}
+    Preferred start: {state.get("preferred_time_start")}
+    Preferred end: {state.get("preferred_time_end")}
+
+    Latest patient message:
     {state["user_message"]}
     """
 
     try:
         result = llm.invoke(classification_prompt)
 
+        intent = result.intent
+
+        if workflow_action == "start_booking":
+            intent = "book_appointment"
+        elif workflow_action == "start_cancellation":
+            intent = "cancel_appointment"
+
         return {
-            "intent": result.intent,
-            "specialisation_name": result.specialisation_name,
-            "doctor_name": result.doctor_name,
-            "appointment_start_at": result.appointment_start_at,
+            "intent": intent,
+
+            "specialisation_name": (
+                result.specialisation_name
+                if result.specialisation_name is not None
+                else state.get("specialisation_name")
+            ),
+
+            "doctor_name": (
+                result.doctor_name
+                if result.doctor_name is not None
+                else state.get("doctor_name")
+            ),
+
+            "appointment_date": (
+                result.appointment_date
+                if result.appointment_date is not None
+                else state.get("appointment_date")
+            ),
+
+            "preferred_time_start": (
+                result.preferred_time_start
+                if result.preferred_time_start is not None
+                else state.get("preferred_time_start")
+            ),
+
+            "preferred_time_end": (
+                result.preferred_time_end
+                if result.preferred_time_end is not None
+                else state.get("preferred_time_end")
+            ),
+
+            "appointment_start_at": (
+                result.appointment_start_at
+                if result.appointment_start_at is not None
+                else state.get("appointment_start_at")
+            ),
+
             "error": None,
         }
 
     except Exception:
         return {
-            "intent": "unknown",
-            "specialisation_name": None,
-            "doctor_name": None,
+            "intent": (
+                "book_appointment"
+                if workflow_action == "start_booking"
+                else "cancel_appointment"
+                if workflow_action == "start_cancellation"
+                else "unknown"
+            ),
+            "specialisation_name": state.get("specialisation_name"),
+            "doctor_name": state.get("doctor_name"),
+            "appointment_date": state.get("appointment_date"),
+            "preferred_time_start": state.get("preferred_time_start"),
+            "preferred_time_end": state.get("preferred_time_end"),
+            "appointment_start_at": state.get("appointment_start_at"),
             "error": "Intent classification failed.",
         }
+
+
+
 
 def general_response(state: ReceptionistState) -> dict:
     """
@@ -416,8 +549,9 @@ def availability_response(state: ReceptionistState) -> dict:
 
 def prepare_booking_confirmation(state: ReceptionistState) -> dict:
     """
-    Resolve doctor details, validate appointment time,
-    and prepare patient confirmation.
+    Resolve doctor details and prepare either:
+    1. Date + preferred time-window availability lookup.
+    2. Exact appointment-time confirmation.
     Does not create an appointment.
     """
 
@@ -432,6 +566,9 @@ def prepare_booking_confirmation(state: ReceptionistState) -> dict:
     clinic_id = state.get("clinic_id")
     doctor_name = state.get("doctor_name")
     start_at = state.get("appointment_start_at")
+    appointment_date = state.get("appointment_date")
+    preferred_time_start = state.get("preferred_time_start")
+    preferred_time_end = state.get("preferred_time_end")
 
     if not clinic_id:
         return {
@@ -449,11 +586,24 @@ def prepare_booking_confirmation(state: ReceptionistState) -> dict:
             "error": None,
         }
 
-    if not start_at:
+    if not start_at and not appointment_date:
         return {
             "response": (
-                f"Which date and time would you prefer "
-                f"for an appointment with {doctor_name}?"
+                f"Which date would you prefer for an appointment "
+                f"with {doctor_name}?"
+            ),
+            "requires_confirmation": False,
+            "confirmation_status": "not_required",
+            "error": None,
+        }
+
+    if not start_at and not (
+        preferred_time_start and preferred_time_end
+    ):
+        return {
+            "response": (
+                f"What time window would you prefer on {appointment_date}? "
+                "For example, morning or afternoon."
             ),
             "requires_confirmation": False,
             "confirmation_status": "not_required",
@@ -463,7 +613,6 @@ def prepare_booking_confirmation(state: ReceptionistState) -> dict:
     db = SessionLocal()
 
     try:
-        # Remove the optional Dr. prefix before searching.
         clean_doctor_name = doctor_name.strip()
 
         if clean_doctor_name.lower().startswith("dr."):
@@ -506,7 +655,33 @@ def prepare_booking_confirmation(state: ReceptionistState) -> dict:
 
         doctor = doctors[0]
 
-        requested_start = datetime.fromisoformat(start_at)
+        # Path 1: Date + preferred time window.
+        # The validator will find matching available slots.
+        if not start_at:
+            return {
+                "doctor_id": doctor["doctor_id"],
+                "doctor_name": doctor["doctor_name"],
+                "appointment_date": date.fromisoformat(
+                    appointment_date
+                ).isoformat(),
+                "preferred_time_start": preferred_time_start,
+                "preferred_time_end": preferred_time_end,
+                "workflow_action": "start_booking",
+                "requires_confirmation": False,
+                "confirmation_status": "not_required",
+                "tool_result": {
+                    "booking_request": {
+                        "doctor_id": doctor["doctor_id"],
+                        "appointment_date": appointment_date,
+                        "preferred_time_start": preferred_time_start,
+                        "preferred_time_end": preferred_time_end,
+                    }
+                },
+                "error": None,
+            }
+
+        # Path 2: Exact appointment time.
+        requested_start = datetime.fromisoformat(str(start_at))
 
         duration = doctor["appointment_duration_minutes"]
 
@@ -526,6 +701,8 @@ def prepare_booking_confirmation(state: ReceptionistState) -> dict:
             "appointment_date": payload.start_at.date().isoformat(),
             "appointment_start_at": payload.start_at.isoformat(),
             "appointment_end_at": payload.end_at.isoformat(),
+            "workflow_action": "start_booking",
+            "idempotency_key": state.get("idempotency_key") or str(uuid4()),
             "requires_confirmation": True,
             "confirmation_status": "pending",
             "tool_result": {
@@ -560,6 +737,362 @@ def prepare_booking_confirmation(state: ReceptionistState) -> dict:
     finally:
         db.close()
 
+def validate_requested_slot(
+    state: ReceptionistState,
+    session_factory=SessionLocal,
+) -> dict:
+    """
+    Verify that the requested appointment start/end interval exactly
+    matches an available slot returned by get_available_slots().
+    Does not create an appointment or leak internal exceptions.
+    """
+
+    existing_response = state.get("response") or ""
+    existing_error = state.get("error")
+    existing_tool_result = dict(state.get("tool_result") or {})
+
+    # Preserve upstream rejection/clarification outcomes from prepare_booking_confirmation.
+    if (
+        state.get("confirmation_status") == "rejected"
+        or existing_error is not None
+    ):
+        return {
+            "workflow_action": None,
+            "idempotency_key": None,        
+            "slot_available": False,
+            "requires_confirmation": False,
+            "confirmation_status": state.get("confirmation_status", "not_required"),
+            "response": existing_response or "Unable to validate the requested appointment slot.",
+            "error": existing_error,
+        }
+
+    clinic_id = state.get("clinic_id")
+    doctor_id = state.get("doctor_id")
+    start_at = state.get("appointment_start_at")
+    end_at = state.get("appointment_end_at")
+    appointment_date = state.get("appointment_date")
+    preferred_time_start = state.get("preferred_time_start")
+    preferred_time_end = state.get("preferred_time_end")
+
+    if not clinic_id or not doctor_id:
+        return {
+            "workflow_action": None,
+            "idempotency_key": None,
+            "slot_available": False,
+            "requires_confirmation": False,
+            "confirmation_status": "not_required",
+            "response": existing_response or "Please provide the doctor.",
+            "error": existing_error,
+        }
+
+    if not start_at and not appointment_date:
+        return {
+            "workflow_action": None,
+            "idempotency_key": None,
+            "slot_available": False,
+            "requires_confirmation": False,
+            "confirmation_status": "not_required",
+            "response": "Which date would you prefer for your appointment?",
+            "error": existing_error,
+        }
+
+    if not start_at and not (
+            preferred_time_start and preferred_time_end
+        ):
+        return {
+                "workflow_action": None,
+                "idempotency_key": None,
+                "slot_available": False,
+                "requires_confirmation": False,
+                "confirmation_status": "not_required",
+                "response": (
+                    f"What time window would you prefer on {appointment_date}? "
+                    "For example, morning or afternoon."
+                ),
+                "error": existing_error,
+        }
+
+    if start_at and not end_at:
+        return {
+                "workflow_action": None,
+                "idempotency_key": None,
+                "slot_available": False,
+                "requires_confirmation": False,
+                "confirmation_status": "not_required",
+                "response": "Please provide a valid appointment start and end time.",
+                "error": existing_error,
+            }
+
+    db = None
+
+    try:    
+        db = session_factory()
+        parsed_clinic_id = UUID(str(clinic_id))
+        parsed_doctor_id = UUID(str(doctor_id))
+
+        requested_start = None
+        requested_end = None
+
+        if start_at:
+            requested_start = datetime.fromisoformat(str(start_at))
+            requested_end = datetime.fromisoformat(str(end_at))
+
+            if (
+                requested_start.tzinfo is None
+                or requested_start.utcoffset() is None
+                or requested_end.tzinfo is None
+                or requested_end.utcoffset() is None
+                or requested_start >= requested_end
+            ):
+                raise ValueError("Invalid timezone or time interval.")
+
+        clinic = (
+            db.query(Clinic)
+            .filter(
+                Clinic.id == parsed_clinic_id,
+                Clinic.is_active.is_(True),
+            )
+            .first()
+        )
+
+        if clinic is not None:
+            clinic_tz = ZoneInfo(clinic.timezone)
+        else:
+            clinic_tz = ZoneInfo("Asia/Kolkata")
+
+        if requested_start is not None:
+            requested_date = requested_start.astimezone(clinic_tz).date()
+        else:
+            requested_date = date.fromisoformat(str(appointment_date))
+
+        available_slots = get_available_slots(
+            db=db,
+            doctor_id=parsed_doctor_id,
+            clinic_id=parsed_clinic_id,
+            appointment_date=requested_date,
+        )
+        # Handle date + preferred time-window booking requests.
+        if requested_start is None:
+            window_start = datetime.strptime(
+                preferred_time_start, "%H:%M"
+            ).time()
+
+            window_end = datetime.strptime(
+                preferred_time_end, "%H:%M"
+            ).time()
+
+            matching_slots = [
+                slot
+                for slot in available_slots
+                if (
+                    slot["start_at"].astimezone(clinic_tz).time().replace(tzinfo=None)
+                    >= window_start
+                    and
+                    slot["end_at"].astimezone(clinic_tz).time().replace(tzinfo=None)
+                    <= window_end
+                )
+            ]
+
+            formatted_slots = [
+                {
+                    "start_at": slot["start_at"].isoformat(),
+                    "end_at": slot["end_at"].isoformat(),
+                }
+                for slot in matching_slots
+            ]
+
+            if not formatted_slots:
+                return {
+                    "slot_available": False,
+                    "requires_confirmation": False,
+                    "confirmation_status": "not_required",
+                    "tool_result": {
+                        **existing_tool_result,
+                        "available_slots": [],
+                    },
+                    "response": (
+                        f"No available slots were found on "
+                        f"{requested_date.strftime('%d %B %Y')} "
+                        f"between {preferred_time_start} and "
+                        f"{preferred_time_end}. "
+                        "Would you like to try another time window?"
+                    ),
+                    "error": None,
+                }
+
+            slot_details = "\n".join(
+                f"{index}. "
+                f"{datetime.fromisoformat(slot['start_at']).strftime('%I:%M %p')} "
+                f"to "
+                f"{datetime.fromisoformat(slot['end_at']).strftime('%I:%M %p')}"
+                for index, slot in enumerate(formatted_slots, start=1)
+            )
+
+            return {
+                "slot_available": False,
+                "requires_confirmation": False,
+                "confirmation_status": "not_required",
+                "tool_result": {
+                    **existing_tool_result,
+                    "available_slots": formatted_slots,
+                },
+                "response": (
+                    f"Here are the available appointments for "
+                    f"{requested_date.strftime('%d %B %Y')} "
+                    f"between {preferred_time_start} and "
+                    f"{preferred_time_end}:\n\n"
+                    f"{slot_details}\n\n"
+                    "Please select a slot by replying with its number "
+                    "or start time. I will show you the appointment "
+                    "details before booking."
+                ),
+                "error": None,
+            } 
+
+        requested_start_utc = requested_start.astimezone(timezone.utc)
+        requested_end_utc = requested_end.astimezone(timezone.utc)
+
+        matched_slot = next(
+            (
+                slot
+                for slot in available_slots
+                if slot["start_at"].astimezone(timezone.utc) == requested_start_utc
+                and slot["end_at"].astimezone(timezone.utc) == requested_end_utc
+            ),
+            None,
+        )
+
+        if matched_slot is not None:
+            booking_request = existing_tool_result.get("booking_request") or {
+                "doctor_id": str(parsed_doctor_id),
+                "start_at": requested_start.isoformat(),
+                "end_at": requested_end.isoformat(),
+            }
+
+            updated_tool_result = {
+                **existing_tool_result,
+                "booking_request": booking_request,
+            }
+
+            confirm_message = (
+                existing_response
+                if existing_response and "confirm" in existing_response.lower()
+                else (
+                    "Your requested appointment slot is available. "
+                    "Please confirm your appointment:\n"
+                    f"Doctor: {state.get('doctor_name') or booking_request['doctor_id']}\n"
+                    f"Start: {booking_request['start_at']}\n"
+                    f"End: {booking_request['end_at']}\n\n"
+                    "Would you like me to proceed with this booking?"
+                )
+            )
+
+            return {
+                "slot_available": True,
+                "doctor_id": state.get("doctor_id") or str(parsed_doctor_id),
+                "doctor_name": state.get("doctor_name"),
+                "appointment_date": state.get("appointment_date") or requested_date.isoformat(),
+                "appointment_start_at": state.get("appointment_start_at") or requested_start.isoformat(),
+                "appointment_end_at": state.get("appointment_end_at") or requested_end.isoformat(),
+                "requires_confirmation": True,
+                "confirmation_status": "pending",
+                "tool_result": updated_tool_result,
+                "response": confirm_message,
+                "error": None,
+            }
+
+        formatted_alternatives = [
+            {
+                "start_at": slot["start_at"].isoformat(),
+                "end_at": slot["end_at"].isoformat(),
+            }
+            for slot in available_slots
+        ]
+
+        if formatted_alternatives:
+            suggestions = "\n".join(
+                f"- {slot['start_at']} to {slot['end_at']}"
+                for slot in formatted_alternatives[:5]
+            )
+            unavailable_response = (
+                "The requested appointment slot is not available. "
+                f"Here are some alternative available slots for "
+                f"{requested_date.strftime('%d %B %Y')}:\n"
+                f"{suggestions}\n\n"
+                "Please choose one of these slots or ask about another date."
+            )
+        else:
+            unavailable_response = (
+                "The requested appointment slot is not available, and there are "
+                f"no open slots for {requested_date.strftime('%d %B %Y')} "
+                "(the doctor may be on leave, off schedule, fully booked, or the "
+                "clinic may be closed for a holiday). Would you like to check another date?"
+            )
+
+        return {
+            "slot_available": False,
+            "requires_confirmation": False,
+            "confirmation_status": "not_required",
+            "tool_result": {
+                "available_slots": formatted_alternatives,
+            },
+            "workflow_action": None,
+            "idempotency_key": None,
+            "response": unavailable_response,
+            "error": None,
+        }
+
+    except (ValueError, TypeError):
+        return {
+            "workflow_action": None,
+            "idempotency_key": None,
+            "slot_available": False,
+            "requires_confirmation": False,
+            "confirmation_status": "not_required",
+            "response": (
+                "The requested appointment details are invalid. "
+                "Please provide a valid future start and end time with timezone information."
+            ),
+            "error": "Invalid appointment slot details.",
+        }
+
+    except HTTPException as exc:
+        return {
+            "workflow_action": None,
+            "idempotency_key": None,
+            "slot_available": False,
+            "requires_confirmation": False,
+            "confirmation_status": "not_required",
+            "response": str(exc.detail),
+            "error": str(exc.detail),
+        }
+
+    except Exception:
+        logger.exception("Slot availability validation failed")
+        return {
+            "workflow_action": None,
+            "idempotency_key": None,
+            "slot_available": False,
+            "requires_confirmation": False,
+            "confirmation_status": "not_required",
+            "response": (
+                "I'm sorry, I couldn't verify appointment slot availability "
+                "right now. Please try again."
+            ),
+            "error": "Slot validation failed.",
+        }
+
+    finally:
+     if db is not None:
+        db.close()
+
+def _clear_booking_workflow_state() -> dict:
+    """Clear transient booking workflow state after a terminal outcome."""
+    return {
+        "workflow_action": None,
+        "requires_confirmation": False,
+    }
+    
 def request_booking_confirmation(state: ReceptionistState) -> dict:
     """
     Pause the workflow and wait for trusted confirmation
@@ -578,17 +1111,19 @@ def request_booking_confirmation(state: ReceptionistState) -> dict:
         return {
             "confirmation_status": "confirmed",
             "requires_confirmation": False,
-            "response": "Your confirmation has been received. Proceeding with the booking.",
+            "response": (
+                "Your confirmation has been received. "
+                "Proceeding with the booking."
+            ),
             "error": None,
         }
 
     return {
+        **_clear_booking_workflow_state(),
         "confirmation_status": "rejected",
-        "requires_confirmation": False,
         "response": "Your appointment booking request has been cancelled.",
         "error": None,
     }
-
 def execute_booking(
     state: ReceptionistState,
     session_factory=SessionLocal,
@@ -601,6 +1136,8 @@ def execute_booking(
 
     if state.get("confirmation_status") != "confirmed":
         return {
+            **_clear_booking_workflow_state(),
+            "confirmation_status": "rejected",
             "response": "Booking was not confirmed.",
             "error": "Patient confirmation required.",
             "appointment_created": False,
@@ -615,15 +1152,18 @@ def execute_booking(
 
     if not all([user_id, clinic_id, idempotency_key, booking_request]):
         return {
+            **_clear_booking_workflow_state(),
+            "confirmation_status": "failed",
             "response": "Unable to process your booking. Please try again.",
             "error": "Incomplete booking workflow state.",
             "appointment_created": False,
         }
 
-    db = session_factory()
+    db = None
 
     try:
-        # Load the patient from the trusted database identity.
+        db = session_factory()
+
         patient = db.scalar(
             select(User).where(
                 User.id == UUID(user_id),
@@ -635,6 +1175,8 @@ def execute_booking(
 
         if patient is None:
             return {
+                **_clear_booking_workflow_state(),
+                "confirmation_status": "failed",
                 "response": "Your patient account could not be verified.",
                 "error": "Patient authentication or clinic validation failed.",
                 "appointment_created": False,
@@ -658,6 +1200,7 @@ def execute_booking(
         )
 
         return {
+            **_clear_booking_workflow_state(),
             "appointment_id": str(appointment.id),
             "appointment_created": True,
             "confirmation_status": "confirmed",
@@ -671,16 +1214,18 @@ def execute_booking(
 
     except HTTPException as exc:
         return {
+            **_clear_booking_workflow_state(),
             "appointment_created": False,
-            "confirmation_status": "confirmed",
+            "confirmation_status": "failed",
             "response": str(exc.detail),
             "error": str(exc.detail),
         }
 
     except Exception:
         return {
+            **_clear_booking_workflow_state(),
             "appointment_created": False,
-            "confirmation_status": "confirmed",
+            "confirmation_status": "failed",
             "response": (
                 "We couldn't complete your booking due to an "
                 "unexpected error. Please contact the clinic."
@@ -689,7 +1234,8 @@ def execute_booking(
         }
 
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 
 def prepare_cancellation_confirmation(

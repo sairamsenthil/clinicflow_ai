@@ -5,8 +5,8 @@ from pathlib import Path
 from fastmcp.client.transports import StdioTransport
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI
-from psycopg_pool import ConnectionPool
-from langgraph.checkpoint.postgres import PostgresSaver
+from psycopg_pool import AsyncConnectionPool
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from fastmcp import Client
 
 from app.core.config import settings
@@ -24,7 +24,7 @@ async def lifespan(app: FastAPI):
         1,
     )
 
-    pool = ConnectionPool(
+    pool = AsyncConnectionPool(
         conninfo=database_url,
         min_size=1,
         max_size=10,
@@ -34,12 +34,12 @@ async def lifespan(app: FastAPI):
 
     async with AsyncExitStack() as exit_stack:
         try:
-            # Start PostgreSQL connection pool.
-            pool.open(wait=True)
+            # Start asynchronous PostgreSQL connection pool.
+            await pool.open(wait=True)
 
-            # Initialize persistent LangGraph checkpointing.
-            checkpointer = PostgresSaver(pool)
-            checkpointer.setup()
+            # Initialize persistent asynchronous LangGraph checkpointing.
+            checkpointer = AsyncPostgresSaver(pool)
+            await checkpointer.setup()
 
             app.state.receptionist_graph = build_receptionist_graph(
                 checkpointer=checkpointer
@@ -72,7 +72,8 @@ async def lifespan(app: FastAPI):
             yield
 
         finally:
-            pool.close()
+            await pool.close()
+
 
 
 app = FastAPI(

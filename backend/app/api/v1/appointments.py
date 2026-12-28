@@ -31,6 +31,13 @@ router = APIRouter(
 
 class BookingConfirmationRequest(BaseModel):
     confirmed: bool
+    doctor_name: str
+    doctor_qualification: str | None = None
+    specialisation_name: str
+    clinic_name: str
+    clinic_address: str | None = None
+    clinic_phone: str | None = None
+    clinic_email: str | None = None
 
 
 @router.post(
@@ -57,6 +64,7 @@ def book_appointment(
     response_model=list[AppointmentResponse],
     status_code=status.HTTP_200_OK,
 )
+
 def get_my_appointments_endpoint(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),

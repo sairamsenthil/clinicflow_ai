@@ -7,6 +7,7 @@ from app.agent.nodes import (
     # Keep your existing imports
     prepare_cancellation_confirmation,
     prepare_rescheduling_confirmation,
+    validate_requested_slot,
 )
 from langgraph.types import Command
 
@@ -686,3 +687,485 @@ async def test_rescheduling_workflow_confirmation(
         assert result["confirmation_status"] == "rejected"
         assert appointment.start_at == old_start_at.astimezone(timezone.utc)
         assert appointment.end_at == old_end_at.astimezone(timezone.utc)
+
+
+def _next_working_day_ist(days_ahead: int = 2) -> datetime:
+    clinic_tz = timezone(timedelta(hours=5, minutes=30))
+    candidate = (datetime.now(clinic_tz) + timedelta(days=days_ahead)).replace(
+        hour=10, minute=0, second=0, microsecond=0
+    )
+    # clinic_setup schedules Monday (0) through Saturday (5).
+    if candidate.weekday() == 6:
+        candidate += timedelta(days=1)
+    return candidate
+
+
+def _make_savepoint_session_factory(db_session):
+    def test_session_factory():
+        return Session(
+            bind=db_session.connection(),
+            join_transaction_mode="create_savepoint",
+        )
+
+    return test_session_factory
+
+
+def test_validate_requested_slot_available_preserves_booking_request(
+    db_session,
+    clinic_setup,
+):
+    start_at = _next_working_day_ist(2)
+    end_at = start_at + timedelta(minutes=30)
+    booking_request = {
+        "doctor_id": str(clinic_setup["doctor"].id),
+        "start_at": start_at.isoformat(),
+        "end_at": end_at.isoformat(),
+    }
+
+    state = {
+        "clinic_id": str(clinic_setup["clinic"].id),
+        "doctor_id": str(clinic_setup["doctor"].id),
+        "doctor_name": clinic_setup["doctor"].full_name,
+        "appointment_date": start_at.date().isoformat(),
+        "appointment_start_at": start_at.isoformat(),
+        "appointment_end_at": end_at.isoformat(),
+        "requires_confirmation": True,
+        "confirmation_status": "pending",
+        "tool_result": {"booking_request": booking_request},
+        "response": "Please confirm your appointment.",
+        "error": None,
+    }
+
+    result = validate_requested_slot(
+        state,
+        session_factory=_make_savepoint_session_factory(db_session),
+    )
+
+    assert result["slot_available"] is True
+    assert result["requires_confirmation"] is True
+    assert result["confirmation_status"] == "pending"
+    assert result["error"] is None
+    assert result["tool_result"]["booking_request"] == booking_request
+    assert result["doctor_id"] == str(clinic_setup["doctor"].id)
+    assert "confirm" in result["response"].lower()
+
+
+def test_validate_requested_slot_matches_utc_equivalent_interval(
+    db_session,
+    clinic_setup,
+):
+    start_ist = _next_working_day_ist(2)
+    end_ist = start_ist + timedelta(minutes=30)
+    start_utc = start_ist.astimezone(timezone.utc)
+    end_utc = end_ist.astimezone(timezone.utc)
+
+    state = {
+        "clinic_id": str(clinic_setup["clinic"].id),
+        "doctor_id": str(clinic_setup["doctor"].id),
+        "doctor_name": clinic_setup["doctor"].full_name,
+        "appointment_date": start_utc.date().isoformat(),
+        "appointment_start_at": start_utc.isoformat(),
+        "appointment_end_at": end_utc.isoformat(),
+        "requires_confirmation": True,
+        "confirmation_status": "pending",
+        "tool_result": {
+            "booking_request": {
+                "doctor_id": str(clinic_setup["doctor"].id),
+                "start_at": start_utc.isoformat(),
+                "end_at": end_utc.isoformat(),
+            }
+        },
+        "response": "",
+        "error": None,
+    }
+
+    result = validate_requested_slot(
+        state,
+        session_factory=_make_savepoint_session_factory(db_session),
+    )
+
+    assert result["slot_available"] is True
+    assert result["requires_confirmation"] is True
+    assert result["confirmation_status"] == "pending"
+
+
+def test_validate_requested_slot_unavailable_returns_alternatives(
+    db_session,
+    clinic_setup,
+):
+    start_at = _next_working_day_ist(2)
+    end_at = start_at + timedelta(minutes=30)
+
+    # Occupy the requested slot.
+    db_session.add(
+        Appointment(
+            clinic_id=clinic_setup["clinic"].id,
+            patient_id=clinic_setup["patient"].id,
+            doctor_id=clinic_setup["doctor"].id,
+            start_at=start_at,
+            end_at=end_at,
+            status="confirmed",
+        )
+    )
+    db_session.flush()
+
+    state = {
+        "clinic_id": str(clinic_setup["clinic"].id),
+        "doctor_id": str(clinic_setup["doctor"].id),
+        "doctor_name": clinic_setup["doctor"].full_name,
+        "appointment_date": start_at.date().isoformat(),
+        "appointment_start_at": start_at.isoformat(),
+        "appointment_end_at": end_at.isoformat(),
+        "requires_confirmation": True,
+        "confirmation_status": "pending",
+        "tool_result": {
+            "booking_request": {
+                "doctor_id": str(clinic_setup["doctor"].id),
+                "start_at": start_at.isoformat(),
+                "end_at": end_at.isoformat(),
+            }
+        },
+        "response": "Please confirm your appointment.",
+        "error": None,
+    }
+
+    result = validate_requested_slot(
+        state,
+        session_factory=_make_savepoint_session_factory(db_session),
+    )
+
+    assert result["slot_available"] is False
+    assert result["requires_confirmation"] is False
+    assert result["confirmation_status"] == "not_required"
+    assert "not available" in result["response"].lower()
+    assert len(result["tool_result"]["available_slots"]) > 0
+    assert all(
+        slot["start_at"] != start_at.isoformat()
+        for slot in result["tool_result"]["available_slots"]
+    )
+
+
+def test_validate_requested_slot_rejects_clinic_holiday(
+    db_session,
+    clinic_setup,
+):
+    from app.models.clinic.clinic_holiday import ClinicHoliday
+
+    start_at = _next_working_day_ist(3)
+    end_at = start_at + timedelta(minutes=30)
+
+    db_session.add(
+        ClinicHoliday(
+            clinic_id=clinic_setup["clinic"].id,
+            holiday_date=start_at.date(),
+            name="Clinic Maintenance Day",
+        )
+    )
+    db_session.flush()
+
+    state = {
+        "clinic_id": str(clinic_setup["clinic"].id),
+        "doctor_id": str(clinic_setup["doctor"].id),
+        "doctor_name": clinic_setup["doctor"].full_name,
+        "appointment_date": start_at.date().isoformat(),
+        "appointment_start_at": start_at.isoformat(),
+        "appointment_end_at": end_at.isoformat(),
+        "requires_confirmation": True,
+        "confirmation_status": "pending",
+        "tool_result": {},
+        "response": "",
+        "error": None,
+    }
+
+    result = validate_requested_slot(
+        state,
+        session_factory=_make_savepoint_session_factory(db_session),
+    )
+
+    assert result["slot_available"] is False
+    assert result["requires_confirmation"] is False
+    assert result["confirmation_status"] == "not_required"
+    assert result["tool_result"]["available_slots"] == []
+    assert "no open slots" in result["response"].lower()
+
+
+def test_validate_requested_slot_rejects_doctor_leave(
+    db_session,
+    clinic_setup,
+):
+    from app.models.clinic.doctor_leave import DoctorLeave
+
+    start_at = _next_working_day_ist(4)
+    end_at = start_at + timedelta(minutes=30)
+
+    db_session.add(
+        DoctorLeave(
+            doctor_id=clinic_setup["doctor"].id,
+            start_at=start_at - timedelta(minutes=30),
+            end_at=end_at + timedelta(minutes=30),
+            reason="Personal leave",
+        )
+    )
+    db_session.flush()
+
+    state = {
+        "clinic_id": str(clinic_setup["clinic"].id),
+        "doctor_id": str(clinic_setup["doctor"].id),
+        "doctor_name": clinic_setup["doctor"].full_name,
+        "appointment_date": start_at.date().isoformat(),
+        "appointment_start_at": start_at.isoformat(),
+        "appointment_end_at": end_at.isoformat(),
+        "requires_confirmation": True,
+        "confirmation_status": "pending",
+        "tool_result": {},
+        "response": "",
+        "error": None,
+    }
+
+    result = validate_requested_slot(
+        state,
+        session_factory=_make_savepoint_session_factory(db_session),
+    )
+
+    assert result["slot_available"] is False
+    assert result["requires_confirmation"] is False
+    assert result["confirmation_status"] == "not_required"
+    assert "not available" in result["response"].lower()
+    assert len(result["tool_result"]["available_slots"]) > 0
+
+
+def test_validate_requested_slot_hides_internal_exception(
+    db_session,
+    clinic_setup,
+):
+    start_at = _next_working_day_ist(2)
+    end_at = start_at + timedelta(minutes=30)
+
+    state = {
+        "clinic_id": str(clinic_setup["clinic"].id),
+        "doctor_id": str(clinic_setup["doctor"].id),
+        "appointment_start_at": start_at.isoformat(),
+        "appointment_end_at": end_at.isoformat(),
+        "requires_confirmation": True,
+        "confirmation_status": "pending",
+        "tool_result": {},
+        "response": "",
+        "error": None,
+    }
+
+    with patch(
+        "app.agent.nodes.get_available_slots",
+        side_effect=RuntimeError("SECRET_DB_PASSWORD_LEAK"),
+    ):
+        result = validate_requested_slot(
+            state,
+            session_factory=_make_savepoint_session_factory(db_session),
+        )
+
+    assert result["slot_available"] is False
+    assert result["requires_confirmation"] is False
+    assert "SECRET_DB_PASSWORD_LEAK" not in result["response"]
+    assert "SECRET_DB_PASSWORD_LEAK" not in (result["error"] or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("confirmed", "expected_count"),
+    [
+        (True, 1),
+        (False, 0),
+    ],
+)
+
+async def test_booking_workflow_validates_slot_and_requires_confirmation(
+    db_session,
+    clinic_setup,
+    confirmed,
+    expected_count,
+):
+    import uuid as uuid_lib
+
+    session_factory = _make_savepoint_session_factory(db_session)
+    start_at = _next_working_day_ist(5)
+    end_at = start_at + timedelta(minutes=30)
+
+    initial_state = {
+        "messages": [],
+        "user_message": "Book an appointment",
+        "intent": "book_appointment",
+        "user_id": str(clinic_setup["patient"].id),
+        "clinic_id": str(clinic_setup["clinic"].id),
+        "user_role": "patient",
+        "specialisation_name": None,
+        "doctor_name": clinic_setup["doctor"].full_name,
+        "doctor_id": None,
+        "appointment_date": None,
+        "appointment_start_at": start_at.isoformat(),
+        "appointment_end_at": None,
+        "idempotency_key": str(uuid_lib.uuid4()),
+        "appointment_id": None,
+        "slot_available": None,
+        "tool_result": None,
+        "requires_confirmation": False,
+        "confirmation_status": "not_required",
+        "workflow_action": "start_booking",
+        "response": "",
+        "error": None,
+        "appointment_created": False,
+    }
+
+    config = {
+        "configurable": {
+            "thread_id": f"booking-validation-test-{uuid_lib.uuid4()}",
+        }
+    }
+
+    with (
+        patch(
+            "app.agent.graph.classify_intent",
+            return_value={
+                "intent": "book_appointment",
+                "doctor_name": clinic_setup["doctor"].full_name,
+                "appointment_start_at": start_at.isoformat(),
+                "error": None,
+            },
+        ),
+        patch("app.agent.nodes.SessionLocal", session_factory),
+    ):
+        graph = build_receptionist_graph(
+            checkpointer=InMemorySaver(),
+            session_factory=session_factory,
+        )
+
+        paused = await graph.ainvoke(
+            initial_state,
+            config=config,
+            context={"mcp_client": None},
+        )
+
+        # Must validate slot and interrupt before creating any appointment.
+        assert paused["slot_available"] is True
+        assert paused["requires_confirmation"] is True
+        assert paused["confirmation_status"] == "pending"
+        assert paused.get("__interrupt__")
+        assert (
+            db_session.query(Appointment)
+            .filter(Appointment.patient_id == clinic_setup["patient"].id)
+            .count()
+            == 0
+        )
+
+        resumed = await graph.ainvoke(
+            Command(resume=confirmed),
+            config=config,
+            context={"mcp_client": None},
+        )
+
+    created_count = (
+        db_session.query(Appointment)
+        .filter(Appointment.patient_id == clinic_setup["patient"].id)
+        .count()
+    )
+
+    assert created_count == expected_count
+    assert resumed["slot_available"] is True
+
+    if confirmed:
+        assert resumed["appointment_created"] is True
+        assert resumed["confirmation_status"] == "confirmed"
+    else:
+        assert resumed["appointment_created"] is False
+        assert resumed["confirmation_status"] == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_booking_workflow_stops_without_interrupt_when_slot_unavailable(
+    db_session,
+    clinic_setup,
+):
+    import uuid as uuid_lib
+
+    session_factory = _make_savepoint_session_factory(db_session)
+    start_at = _next_working_day_ist(5)
+    end_at = start_at + timedelta(minutes=30)
+
+    # Pre-book the slot so it is unavailable.
+    db_session.add(
+        Appointment(
+            clinic_id=clinic_setup["clinic"].id,
+            patient_id=clinic_setup["patient"].id,
+            doctor_id=clinic_setup["doctor"].id,
+            start_at=start_at,
+            end_at=end_at,
+            status="confirmed",
+        )
+    )
+    db_session.flush()
+
+    initial_state = {
+        "messages": [],
+        "user_message": "Book an appointment",
+        "intent": "book_appointment",
+        "user_id": str(clinic_setup["patient"].id),
+        "clinic_id": str(clinic_setup["clinic"].id),
+        "user_role": "patient",
+        "specialisation_name": None,
+        "doctor_name": clinic_setup["doctor"].full_name,
+        "doctor_id": None,
+        "appointment_date": None,
+        "appointment_start_at": start_at.isoformat(),
+        "appointment_end_at": None,
+        "idempotency_key": str(uuid_lib.uuid4()),
+        "appointment_id": None,
+        "slot_available": None,
+        "tool_result": None,
+        "requires_confirmation": False,
+        "confirmation_status": "not_required",
+        "workflow_action": "start_booking",
+        "response": "",
+        "error": None,
+        "appointment_created": False,
+    }
+
+    config = {
+        "configurable": {
+            "thread_id": f"booking-unavailable-test-{uuid_lib.uuid4()}",
+        }
+    }
+
+    with (
+        patch(
+            "app.agent.graph.classify_intent",
+            return_value={
+                "intent": "book_appointment",
+                "doctor_name": clinic_setup["doctor"].full_name,
+                "appointment_start_at": start_at.isoformat(),
+                "error": None,
+            },
+        ),
+        patch("app.agent.nodes.SessionLocal", session_factory),
+    ):
+        graph = build_receptionist_graph(
+            checkpointer=InMemorySaver(),
+            session_factory=session_factory,
+        )
+
+        result = await graph.ainvoke(
+            initial_state,
+            config=config,
+            context={"mcp_client": None},
+        )
+
+    assert result["slot_available"] is False
+    assert result["requires_confirmation"] is False
+    assert result["confirmation_status"] == "not_required"
+    assert not result.get("__interrupt__")
+    assert result["appointment_created"] is False
+    assert "not available" in result["response"].lower()
+    # Still only the pre-existing appointment.
+    assert (
+        db_session.query(Appointment)
+        .filter(Appointment.patient_id == clinic_setup["patient"].id)
+        .count()
+        == 1
+    )

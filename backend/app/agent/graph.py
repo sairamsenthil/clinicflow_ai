@@ -12,6 +12,7 @@ from app.agent.nodes import (
     doctor_search_response,
     availability_response,
     prepare_booking_confirmation,
+    validate_requested_slot,
     request_booking_confirmation,
     clinic_information_response,
     prepare_cancellation_confirmation,
@@ -66,6 +67,15 @@ def route_after_booking_preparation(state: ReceptionistState):
     return "end"
 
 
+def route_after_slot_validation(state: ReceptionistState):
+    if (
+        state.get("slot_available") is True
+        and state.get("requires_confirmation") is True
+    ):
+        return "request_confirmation"
+    return "end"
+
+
 def route_after_booking_confirmation(state: ReceptionistState):
     if state.get("confirmation_status") == "confirmed":
         return "execute_booking"
@@ -103,6 +113,14 @@ def build_receptionist_graph(
     workflow.add_node("doctor_search_response", doctor_search_response)
     workflow.add_node("availability_response", availability_response)
     workflow.add_node("prepare_booking_confirmation",prepare_booking_confirmation)
+    workflow.add_node(
+        "validate_requested_slot",
+        lambda state: validate_requested_slot(
+            state,
+            session_factory=session_factory,
+            
+        ),
+    )
     workflow.add_node("request_booking_confirmation",request_booking_confirmation)
     workflow.add_node("clinic_information_response",clinic_information_response)
     workflow.add_node("execute_booking", lambda state: execute_booking(state,session_factory=session_factory),
@@ -168,9 +186,14 @@ def build_receptionist_graph(
     workflow.add_edge("availability_response", END)
     workflow.add_edge("clinic_information_response", END)
 
-    workflow.add_conditional_edges(
+    workflow.add_edge(
         "prepare_booking_confirmation",
-        route_after_booking_preparation,
+        "validate_requested_slot",
+    )
+
+    workflow.add_conditional_edges(
+        "validate_requested_slot",
+        route_after_slot_validation,
         {
             "request_confirmation": "request_booking_confirmation",
             "end": END,
@@ -196,6 +219,15 @@ def build_receptionist_graph(
 )
 
     workflow.add_conditional_edges(
+    "request_cancellation_confirmation",
+    route_after_cancellation_confirmation,
+    {
+        "execute_cancellation": "execute_cancellation",
+        "end": END,
+    },
+)
+
+    workflow.add_conditional_edges(
     "request_rescheduling_confirmation",
     route_after_rescheduling_confirmation,
     {
@@ -205,14 +237,14 @@ def build_receptionist_graph(
 )
  
 
-    workflow.add_conditional_edges(
-        "request_rescheduling_confirmation",
-        route_after_cancellation_confirmation,
-        {
-            "execute_cancellation": "execute_rescheduling",
-            "end": END,
-        },
-    )
+    # workflow.add_conditional_edges(
+    #     "request_rescheduling_confirmation",
+    #     route_after_cancellation_confirmation,
+    #     {
+    #         "execute_cancellation": "execute_rescheduling",
+    #         "end": END,
+    #     },
+    # )
 
     workflow.add_conditional_edges(
     "prepare_rescheduling_confirmation",
