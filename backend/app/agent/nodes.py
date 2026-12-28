@@ -1,6 +1,6 @@
  
 from uuid import UUID
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Literal
 
 from fastapi import HTTPException
@@ -50,9 +50,9 @@ from app.services.appointments.availability_service import (
 
 from app.services.rag.answer_generator import generate_policy_answer
 
-
 Intent = Literal[
     "policy_question",
+    "clinic_information",
     "find_doctor",
     "check_availability",
     "book_appointment",
@@ -68,6 +68,31 @@ class IntentClassification(BaseModel):
         description="The patient's primary request category."
     )
 
+    specialisation_name: str | None = Field(
+        default=None,
+        description=(
+            "The medical or dental specialisation explicitly "
+            "requested by the patient. Return the specialisation "
+            "name, or null if none is mentioned."
+        ),
+    )
+
+    doctor_name: str | None = Field(
+        default=None,
+        description=(
+            "The doctor's name explicitly requested by the patient. "
+            "Return the full name, or null if none is mentioned."
+        ),
+    )
+
+    appointment_start_at: str | None = Field(
+    default=None,
+    description=(
+        "Requested appointment start datetime in ISO 8601 format "
+        "with Asia/Kolkata timezone offset (+05:30). "
+        "Return null if no date or time is provided."
+    ),
+    )
 
 def get_llm():
     return ChatOllama(
@@ -76,19 +101,24 @@ def get_llm():
         temperature=0,
     )
 
-
 def classify_intent(state: ReceptionistState) -> dict:
     """
-    Identify the patient's intent using the local Ollama model.
+    Identify patient intent and extract doctor search details.
     """
-        # Trusted booking workflow initiated by the backend.
+
     workflow_action = state.get("workflow_action")
 
     if workflow_action == "start_booking":
-        return {"intent": "book_appointment", "error": None}
+        return {
+            "intent": "book_appointment",
+            "error": None,
+        }
 
     if workflow_action == "start_cancellation":
-        return {"intent": "cancel_appointment", "error": None}
+        return {
+            "intent": "cancel_appointment",
+            "error": None,
+        }
 
     llm = get_llm().with_structured_output(IntentClassification)
 
@@ -97,7 +127,8 @@ def classify_intent(state: ReceptionistState) -> dict:
 
     Available intents:
     - policy_question: clinic timings, fees, insurance, refunds, policies
-    - clinic_information: clinic address, phone number, email, available specialisations, or clinic holidays
+    - clinic_information: clinic address, phone number, email,
+      available specialisations, or clinic holidays
     - find_doctor: finding a doctor or specialisation
     - check_availability: checking available appointment dates or slots
     - book_appointment: requesting a new appointment
@@ -105,6 +136,21 @@ def classify_intent(state: ReceptionistState) -> dict:
     - cancel_appointment: cancelling an existing appointment
     - general_query: greetings or general conversation
     - unknown: unclear or unsupported request
+    - Extract appointment_start_at when the patient requests a booking.
+    - Use ISO 8601 format with the Asia/Kolkata timezone offset (+05:30).
+    - Use the current date as the reference for relative dates.
+    - Return null if the patient has not provided a date and time.
+    - Never invent an appointment date or time.
+
+    Also extract:
+    - specialisation_name: The exact specialisation mentioned.
+    - doctor_name: The doctor's name mentioned.
+
+    Important:
+    - Extract specialisation even when the intent is book_appointment.
+    - Extract doctor name if explicitly mentioned.
+    - Do not invent a specialisation or doctor name.
+    - Return null when either value is not mentioned.
 
     Patient message:
     {state["user_message"]}
@@ -115,12 +161,17 @@ def classify_intent(state: ReceptionistState) -> dict:
 
         return {
             "intent": result.intent,
+            "specialisation_name": result.specialisation_name,
+            "doctor_name": result.doctor_name,
+            "appointment_start_at": result.appointment_start_at,
             "error": None,
         }
 
     except Exception:
         return {
             "intent": "unknown",
+            "specialisation_name": None,
+            "doctor_name": None,
             "error": "Intent classification failed.",
         }
 
@@ -365,7 +416,8 @@ def availability_response(state: ReceptionistState) -> dict:
 
 def prepare_booking_confirmation(state: ReceptionistState) -> dict:
     """
-    Validate booking details and prepare patient confirmation.
+    Resolve doctor details, validate appointment time,
+    and prepare patient confirmation.
     Does not create an appointment.
     """
 
@@ -377,60 +429,136 @@ def prepare_booking_confirmation(state: ReceptionistState) -> dict:
             "error": "Patient role required.",
         }
 
-    doctor_id = state.get("doctor_id")
+    clinic_id = state.get("clinic_id")
+    doctor_name = state.get("doctor_name")
     start_at = state.get("appointment_start_at")
-    end_at = state.get("appointment_end_at")
 
-    if not doctor_id or not start_at or not end_at:
+    if not clinic_id:
+        return {
+            "response": "I couldn't identify your clinic. Please try again.",
+            "requires_confirmation": False,
+            "confirmation_status": "not_required",
+            "error": "Missing clinic context.",
+        }
+
+    if not doctor_name:
+        return {
+            "response": "Which doctor would you like to book with?",
+            "requires_confirmation": False,
+            "confirmation_status": "not_required",
+            "error": None,
+        }
+
+    if not start_at:
         return {
             "response": (
-                "Please provide the doctor and a valid appointment "
-                "time before proceeding."
+                f"Which date and time would you prefer "
+                f"for an appointment with {doctor_name}?"
             ),
             "requires_confirmation": False,
             "confirmation_status": "not_required",
             "error": None,
         }
 
+    db = SessionLocal()
+
     try:
-        payload = AppointmentCreate(
-            doctor_id=doctor_id,
-            start_at=datetime.fromisoformat(start_at),
-            end_at=datetime.fromisoformat(end_at),
+        # Remove the optional Dr. prefix before searching.
+        clean_doctor_name = doctor_name.strip()
+
+        if clean_doctor_name.lower().startswith("dr."):
+            clean_doctor_name = clean_doctor_name[3:].strip()
+
+        doctors = search_doctors(
+            db=db,
+            clinic_id=UUID(str(clinic_id)),
+            doctor_name=clean_doctor_name,
         )
+
+        if not doctors:
+            return {
+                "response": (
+                    f"I couldn't find an active doctor named "
+                    f"{doctor_name} in this clinic."
+                ),
+                "requires_confirmation": False,
+                "confirmation_status": "not_required",
+                "error": None,
+            }
+
+        if len(doctors) > 1:
+            doctor_options = "\n".join(
+                f"- {doctor['doctor_name']} "
+                f"({doctor['specialisation']})"
+                for doctor in doctors
+            )
+
+            return {
+                "response": (
+                    "I found multiple matching doctors. "
+                    "Please specify which one you prefer:\n"
+                    f"{doctor_options}"
+                ),
+                "requires_confirmation": False,
+                "confirmation_status": "not_required",
+                "error": None,
+            }
+
+        doctor = doctors[0]
+
+        requested_start = datetime.fromisoformat(start_at)
+
+        duration = doctor["appointment_duration_minutes"]
+
+        requested_end = requested_start + timedelta(
+            minutes=duration
+        )
+
+        payload = AppointmentCreate(
+            doctor_id=UUID(doctor["doctor_id"]),
+            start_at=requested_start,
+            end_at=requested_end,
+        )
+
+        return {
+            "doctor_id": doctor["doctor_id"],
+            "doctor_name": doctor["doctor_name"],
+            "appointment_date": payload.start_at.date().isoformat(),
+            "appointment_start_at": payload.start_at.isoformat(),
+            "appointment_end_at": payload.end_at.isoformat(),
+            "requires_confirmation": True,
+            "confirmation_status": "pending",
+            "tool_result": {
+                "booking_request": {
+                    "doctor_id": str(payload.doctor_id),
+                    "start_at": payload.start_at.isoformat(),
+                    "end_at": payload.end_at.isoformat(),
+                }
+            },
+            "response": (
+                "Please confirm your appointment:\n"
+                f"Doctor: {doctor['doctor_name']}\n"
+                f"Specialisation: {doctor['specialisation']}\n"
+                f"Start: {payload.start_at.isoformat()}\n"
+                f"End: {payload.end_at.isoformat()}\n\n"
+                "Would you like me to proceed with this booking?"
+            ),
+            "error": None,
+        }
 
     except (ValueError, TypeError):
         return {
             "response": (
-                "The appointment details are invalid or the selected "
-                "time is in the past. Please check and try again."
+                "The appointment date or time is invalid. "
+                "Please provide a valid future date and time."
             ),
             "requires_confirmation": False,
             "confirmation_status": "not_required",
             "error": "Invalid appointment details.",
         }
 
-    doctor_name = state.get("doctor_name") or "the selected doctor"
-
-    return {
-        "requires_confirmation": True,
-        "confirmation_status": "pending",
-        "tool_result": {
-            "booking_request": {
-                "doctor_id": str(payload.doctor_id),
-                "start_at": payload.start_at.isoformat(),
-                "end_at": payload.end_at.isoformat(),
-            }
-        },
-        "response": (
-            "Please confirm your appointment:\n"
-            f"Doctor: {doctor_name}\n"
-            f"Start: {payload.start_at.isoformat()}\n"
-            f"End: {payload.end_at.isoformat()}\n\n"
-            "Would you like me to proceed with this booking?"
-        ),
-        "error": None,
-    }
+    finally:
+        db.close()
 
 def request_booking_confirmation(state: ReceptionistState) -> dict:
     """

@@ -4,6 +4,7 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const CLINIC_ID = process.env.NEXT_PUBLIC_CLINIC_ID!;
 
 interface Message {
   role: "user" | "assistant";
@@ -21,7 +22,7 @@ interface ChatResponse {
 }
 export default function Home() {
   const [token, setToken] = useState("");
-  const [isInitialized, setIsInitialized] = useState(false);
+
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
@@ -39,32 +40,35 @@ export default function Home() {
     setLoginLoading(true);
 
     try {
-      // FastAPI OAuth2PasswordRequestForm expects form-encoded data.
-      const formData = new URLSearchParams();
-      formData.append("username", email);
-      formData.append("password", password);
-
       const response = await fetch(`${API_URL}/api/v1/auth/login`, {
         method: "POST",
         headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
+          "Content-Type": "application/json",
           Accept: "application/json",
         },
-        body: formData.toString(),
+        body: JSON.stringify({
+          clinic_id: CLINIC_ID,
+          email: email,
+          password: password,
+        }),
       });
 
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || "Login failed. Check your credentials.");
+        throw new Error(
+          typeof data.detail === "string"
+            ? data.detail
+            : "Login failed. Please check your credentials.",
+        );
       }
 
       if (!data.access_token) {
-        throw new Error("The login response did not contain an access token.");
+        throw new Error("Access token was not returned by the server.");
       }
 
-      // localStorage.setItem("clinicflow_token", data.access_token);
-      // setToken(data.access_token);
+      localStorage.setItem("clinicflow_token", data.access_token);
+      setToken(data.access_token);
       setPassword("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to log in.");
@@ -147,10 +151,6 @@ export default function Home() {
     setError("");
   }
 
-  if (!isInitialized) {
-    return null;
-  }
-
   if (!token) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-slate-100 px-4">
@@ -179,7 +179,7 @@ export default function Home() {
                 required
                 autoComplete="username"
                 placeholder="Enter your email"
-                className="w-full rounded-lg border border-slate-300 px-4 py-3 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3 text-slate-900 placeholder:text-slate-400 caret-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
               />
             </div>
 
@@ -198,7 +198,7 @@ export default function Home() {
                 required
                 autoComplete="current-password"
                 placeholder="Enter your password"
-                className="w-full rounded-lg border border-slate-300 px-4 py-3 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3 text-slate-900 placeholder:text-slate-400 caret-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
               />
             </div>
 
