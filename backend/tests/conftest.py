@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 import pytest
 from datetime import date, datetime, time, timedelta, timezone
 import uuid
@@ -127,15 +129,36 @@ def api_client(db_session, clinic_setup):
         return clinic_setup["patient"]
 
     original_overrides = app.dependency_overrides.copy()
+    original_lifespan = app.router.lifespan_context
+    missing_state = object()
+    original_mcp_client = getattr(app.state, "mcp_client", missing_state)
+    original_graph = getattr(app.state, "receptionist_graph", missing_state)
+
+    @asynccontextmanager
+    async def test_lifespan(_app):
+        yield
 
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_current_user] = (
         override_get_current_user
     )
+    app.router.lifespan_context = test_lifespan
+    app.state.mcp_client = object()
 
     try:
         with TestClient(app) as client:
             yield client
     finally:
+        app.router.lifespan_context = original_lifespan
+        if original_mcp_client is missing_state:
+            if hasattr(app.state, "mcp_client"):
+                delattr(app.state, "mcp_client")
+        else:
+            app.state.mcp_client = original_mcp_client
+        if original_graph is missing_state:
+            if hasattr(app.state, "receptionist_graph"):
+                delattr(app.state, "receptionist_graph")
+        else:
+            app.state.receptionist_graph = original_graph
         app.dependency_overrides.clear()
         app.dependency_overrides.update(original_overrides)

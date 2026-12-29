@@ -154,19 +154,40 @@ export function ChatWorkspace() {
             <ChatEmptyState onSelectPrompt={(prompt) => void sendMessage(prompt)} />
           ) : (
             <div className="mx-auto flex max-w-3xl flex-col gap-5">
-              {activeThread.messages.map((message) => (
-                <MessageBubble
-                  key={message.id}
-                  message={message}
-                  disabled={sending}
-                  onRetry={(msg) =>
-                    void sendMessage(msg.content, { retryMessageId: msg.id })
-                  }
-                  onConfirm={(messageId, confirmed) =>
-                    void confirmPendingAction(messageId, confirmed)
-                  }
-                />
-              ))}
+              {activeThread.messages.map((message, index) => {
+                // Show active confirm/decline buttons only on the latest pending message.
+                const isLatest = index === activeThread.messages.length - 1;
+                const messageForRender =
+                  !isLatest &&
+                  (message.meta?.requiresConfirmation ||
+                    message.meta?.interrupted)
+                    ? {
+                        ...message,
+                        meta: {
+                          ...message.meta,
+                          requiresConfirmation: false,
+                          interrupted: false,
+                        },
+                      }
+                    : message;
+                return (
+                  <MessageBubble
+                    key={message.id}
+                    message={messageForRender}
+                    disabled={sending}
+                    onRetry={(msg) =>
+                      void sendMessage(msg.content, { retryMessageId: msg.id })
+                    }
+                    onConfirm={(messageId, confirmed) =>
+                      void confirmPendingAction(
+                        activeThread.conversationId,
+                        messageId,
+                        confirmed,
+                      )
+                    }
+                  />
+                );
+              })}
 
               {sending && <TypingIndicator />}
 

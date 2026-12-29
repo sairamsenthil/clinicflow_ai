@@ -494,9 +494,17 @@ def test_overlapping_schedules_do_not_return_overlapping_slots(
 def test_patient_can_start_booking_workflow(
     api_client,
     clinic_setup,
+    db_session,
 ):
+    def test_session_factory():
+        return Session(
+            bind=db_session.connection(),
+            join_transaction_mode="create_savepoint",
+        )
+
     app.state.receptionist_graph = build_receptionist_graph(
-        checkpointer=InMemorySaver()
+        checkpointer=InMemorySaver(),
+        session_factory=test_session_factory,
     )
 
     start_at, end_at = get_future_slot()

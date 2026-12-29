@@ -34,15 +34,15 @@ def create_access_token(
 
     now = datetime.now(timezone.utc)
 
-    expires_at = now + timedelta(
-        minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES
-    )
+    # expires_at = now + timedelta(
+    #     minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES
+    # )
 
     payload = {
         "sub": str(user_id),
         "iss": settings.JWT_ISSUER,
         "iat": now,
-        "exp": expires_at,
+        # "exp": expires_at,
         "type": "access",
     }
 

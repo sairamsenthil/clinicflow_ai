@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { confirmChatAction, sendChatMessage } from "@/lib/api/chat";
 import { ApiError } from "@/lib/api/client";
 import {
@@ -16,10 +16,17 @@ export function useChatThreads(clinicId?: string, userId?: string) {
   const [threads, setThreads] = useState<ChatThread[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string>("");
 
-  // Load persisted threads namespaced by clinic + user
+  // Per-conversation loading & error state so threads never leak UI state.
+  const [loadingByThread, setLoadingByThread] = useState<
+    Record<string, boolean>
+  >({});
+  const [errorByThread, setErrorByThread] = useState<Record<string, string>>(
+    {},
+  );
+  const inFlightRef = useRef<Set<string>>(new Set());
+
+  // Load persisted threads namespaced by clinic + user.
   useEffect(() => {
     if (!clinicId || !userId) return;
     let active = true;
@@ -35,7 +42,7 @@ export function useChatThreads(clinicId?: string, userId?: string) {
     };
   }, [clinicId, userId]);
 
-  // Persist thread changes back to localStorage
+  // Persist thread changes back to localStorage.
   useEffect(() => {
     if (!hydrated || !clinicId || !userId) return;
     saveThreads(clinicId, userId, threads);
@@ -44,14 +51,37 @@ export function useChatThreads(clinicId?: string, userId?: string) {
   const activeThread =
     threads.find((t) => t.conversationId === activeThreadId) ?? null;
 
+  const sending = Boolean(activeThreadId && loadingByThread[activeThreadId]);
+  const error = activeThreadId ? (errorByThread[activeThreadId] ?? "") : "";
+
+  const setThreadLoading = useCallback((threadId: string, value: boolean) => {
+    setLoadingByThread((prev) => {
+      if (value) return { ...prev, [threadId]: true };
+      if (!(threadId in prev)) return prev;
+      const next = { ...prev };
+      delete next[threadId];
+      return next;
+    });
+  }, []);
+
+  const setThreadError = useCallback((threadId: string, message: string) => {
+    setErrorByThread((prev) => {
+      if (!message) {
+        if (!(threadId in prev)) return prev;
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      }
+      return { ...prev, [threadId]: message };
+    });
+  }, []);
+
   const startNewChat = useCallback(() => {
     setActiveThreadId(null);
-    setError("");
   }, []);
 
   const selectThread = useCallback((conversationId: string) => {
     setActiveThreadId(conversationId);
-    setError("");
   }, []);
 
   const deleteThread = useCallback(
@@ -63,8 +93,11 @@ export function useChatThreads(clinicId?: string, userId?: string) {
         }
         return next;
       });
+      setThreadLoading(conversationId, false);
+      setThreadError(conversationId, "");
+      inFlightRef.current.delete(conversationId);
     },
-    [activeThreadId],
+    [activeThreadId, setThreadError, setThreadLoading],
   );
 
   const clearAllThreads = useCallback(() => {
@@ -73,23 +106,30 @@ export function useChatThreads(clinicId?: string, userId?: string) {
     }
     setThreads([]);
     setActiveThreadId(null);
-    setError("");
+    setLoadingByThread({});
+    setErrorByThread({});
+    inFlightRef.current.clear();
   }, [clinicId, userId]);
 
   const sendMessage = useCallback(
     async (rawText: string, options?: { retryMessageId?: string }) => {
       const content = rawText.trim();
-      if (!content || sending) return;
+      if (!content) return;
 
-      setError("");
-      setSending(true);
-
-      const now = new Date().toISOString();
       const targetConversationId =
         activeThreadId && !activeThreadId.startsWith("draft-")
           ? activeThreadId
           : undefined;
       const tempThreadId = targetConversationId ?? `draft-${createClientId()}`;
+
+      // Prevent duplicate concurrent submissions within the same conversation.
+      if (inFlightRef.current.has(tempThreadId)) return;
+      inFlightRef.current.add(tempThreadId);
+
+      setThreadError(tempThreadId, "");
+      setThreadLoading(tempThreadId, true);
+
+      const now = new Date().toISOString();
       const userMessageId = options?.retryMessageId ?? createClientId();
 
       const userMessage: ChatMessage = {
@@ -100,7 +140,7 @@ export function useChatThreads(clinicId?: string, userId?: string) {
         status: "sent",
       };
 
-      // Optimistically insert user message (or reset failed status on retry)
+      // Optimistically insert user message (or update failed message in-place on retry).
       setThreads((prev) => {
         const existingIndex = prev.findIndex(
           (t) => t.conversationId === tempThreadId,
@@ -108,7 +148,10 @@ export function useChatThreads(clinicId?: string, userId?: string) {
         if (existingIndex >= 0) {
           const updated = [...prev];
           const existing = updated[existingIndex];
-          const nextMessages = options?.retryMessageId
+          const alreadyExists = existing.messages.some(
+            (m) => m.id === userMessageId,
+          );
+          const nextMessages = alreadyExists
             ? existing.messages.map((m) =>
                 m.id === userMessageId ? { ...m, status: "sent" as const } : m,
               )
@@ -173,7 +216,9 @@ export function useChatThreads(clinicId?: string, userId?: string) {
           return next.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
         });
 
-        setActiveThreadId(resolvedId);
+        // Only update activeThreadId if the user is still viewing this draft/thread.
+        setActiveThreadId((curr) => (curr === tempThreadId ? resolvedId : curr));
+        setThreadError(resolvedId, "");
       } catch (err) {
         const message =
           err instanceof ApiError
@@ -181,9 +226,8 @@ export function useChatThreads(clinicId?: string, userId?: string) {
             : err instanceof Error
               ? err.message
               : "Unable to send your message. Please try again.";
-        setError(message);
+        setThreadError(tempThreadId, message);
 
-        // Mark the optimistic user message as failed so user can retry cleanly
         setThreads((prev) =>
           prev.map((thread) => {
             if (thread.conversationId !== tempThreadId) return thread;
@@ -196,26 +240,34 @@ export function useChatThreads(clinicId?: string, userId?: string) {
           }),
         );
       } finally {
-        setSending(false);
+        setThreadLoading(tempThreadId, false);
+        inFlightRef.current.delete(tempThreadId);
       }
     },
-    [activeThreadId, sending],
+    [activeThreadId, setThreadError, setThreadLoading],
   );
 
   const confirmPendingAction = useCallback(
-    async (messageId: string, confirmed: boolean) => {
-      if (sending) return;
-      if (!activeThreadId || activeThreadId.startsWith("draft-")) {
-        setError("Unable to identify the conversation for this confirmation.");
+    async (threadId: string, messageId: string, confirmed: boolean) => {
+      if (!threadId || threadId.startsWith("draft-")) {
+        if (threadId) {
+          setThreadError(
+            threadId,
+            "Unable to identify the conversation for this confirmation.",
+          );
+        }
         return;
       }
 
-      setError("");
-      setSending(true);
+      if (inFlightRef.current.has(threadId)) return;
+      inFlightRef.current.add(threadId);
+
+      setThreadError(threadId, "");
+      setThreadLoading(threadId, true);
 
       try {
         const res = await confirmChatAction({
-          conversation_id: activeThreadId,
+          conversation_id: threadId,
           confirmed,
         });
 
@@ -237,7 +289,7 @@ export function useChatThreads(clinicId?: string, userId?: string) {
         // Clear the pending confirmation state only after a successful resume response.
         setThreads((prev) => {
           const next = prev.map((thread) => {
-            if (thread.conversationId !== activeThreadId) return thread;
+            if (thread.conversationId !== threadId) return thread;
             return {
               ...thread,
               conversationId: res.conversation_id,
@@ -263,7 +315,9 @@ export function useChatThreads(clinicId?: string, userId?: string) {
           return next.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
         });
 
-        setActiveThreadId(res.conversation_id);
+        setActiveThreadId((curr) =>
+          curr === threadId ? res.conversation_id : curr,
+        );
       } catch (err) {
         const message =
           err instanceof ApiError
@@ -271,12 +325,13 @@ export function useChatThreads(clinicId?: string, userId?: string) {
             : err instanceof Error
               ? err.message
               : "Unable to process your confirmation. Please try again.";
-        setError(message);
+        setThreadError(threadId, message);
       } finally {
-        setSending(false);
+        setThreadLoading(threadId, false);
+        inFlightRef.current.delete(threadId);
       }
     },
-    [activeThreadId, sending],
+    [setThreadError, setThreadLoading],
   );
 
   return {
@@ -286,7 +341,6 @@ export function useChatThreads(clinicId?: string, userId?: string) {
     hydrated,
     sending,
     error,
-    setError,
     startNewChat,
     selectThread,
     deleteThread,

@@ -10,7 +10,10 @@ from app.services.rag.retriever import (
 
 import re
 import logging
+import time
 logger = logging.getLogger(__name__)
+
+from app.services.observability.trace_store import record_rag_pipeline, record_stage
 
 def build_context(documents) -> str:
     """
@@ -297,13 +300,68 @@ def generate_policy_answer(question: str, k: int = 3) -> dict:
         raise ValueError("Question cannot be empty.")
 
     # Step 1: Retrieve chunks with relevance scores
+    vec_started = time.perf_counter()
     scored_documents = retrieve_policy_chunks_with_scores(
         query=question,
         k=k,
     )
+    vec_ms = (time.perf_counter() - vec_started) * 1000
+
+    candidates = [
+        {
+            "rank": idx,
+            "chunk_id": doc.metadata.get("chunk_id") or f"chunk-{idx}",
+            "document_id": doc.metadata.get("document_id") or "Unknown",
+            "title": doc.metadata.get("title") or "Clinic Policy",
+            "page_number": doc.metadata.get("page_number"),
+            "vector_score": round(float(score), 4),
+            "bm25_score": None,
+            "reranker_score": None,
+            "status": "selected" if score >= 0.50 else "rejected",
+            "text": doc.page_content,
+        }
+        for idx, (doc, score) in enumerate(scored_documents, start=1)
+    ]
+
+    record_stage(
+        stage="rag",
+        name="vector_retrieval",
+        status="ok",
+        duration_ms=vec_ms,
+        input_summary={"query": question.strip(), "k": k, "embedding_model": settings.OLLAMA_EMBEDDING_MODEL},
+        output_summary={
+            "retrieved_count": len(scored_documents),
+            "top_score": round(max((float(s) for _, s in scored_documents), default=0.0), 4),
+            "threshold": 0.50,
+        },
+        metadata={"retrieval_method": "chroma_vector_similarity"},
+    )
 
     # Step 2: Reject queries with low retrieval relevance
     if not is_retrieval_relevant(scored_documents):
+        for c in candidates:
+            c["status"] = "rejected"
+        record_rag_pipeline({
+            "original_query": question.strip(),
+            "retrieval_query": question.strip(),
+            "retrieval_method": "vector_similarity (ChromaDB)",
+            "embedding_model": settings.OLLAMA_EMBEDDING_MODEL,
+            "reranker_model": None,
+            "hybrid_used": False,
+            "threshold": 0.50,
+            "counts": {
+                "vector": len(candidates),
+                "bm25": 0,
+                "hybrid": 0,
+                "reranked": 0,
+                "selected": 0,
+            },
+            "candidates": candidates,
+            "sources": [],
+            "generation_status": "insufficient_relevance",
+            "citation_validation": None,
+            "context_size_chars": 0,
+        })
         return {
             "answer": (
                 "I couldn't find relevant information in the available "
@@ -320,9 +378,25 @@ def generate_policy_answer(question: str, k: int = 3) -> dict:
     ]
 
     # Step 4: Build context
+    ctx_started = time.perf_counter()
     context = build_context(documents)
+    ctx_ms = (time.perf_counter() - ctx_started) * 1000
+    record_stage(
+        stage="context",
+        name="rag_context_assembly",
+        status="ok",
+        duration_ms=ctx_ms,
+        output_summary={
+            "selected_chunks": len(documents),
+            "context_size_chars": len(context),
+            "context_preview": context[:1200],
+            "model": settings.OLLAMA_CHAT_MODEL,
+            "temperature": 0.2,
+        },
+    )
 
     # Step 5: Generate grounded answer with failure handling
+    llm_started = time.perf_counter()
     try:
         answer_chain = create_answer_chain()
 
@@ -330,8 +404,25 @@ def generate_policy_answer(question: str, k: int = 3) -> dict:
             "question": question.strip(),
             "context": context,
         })
+        llm_ms = (time.perf_counter() - llm_started) * 1000
+        record_stage(
+            stage="llm",
+            name="ollama_policy_generation",
+            status="ok",
+            duration_ms=llm_ms,
+            input_summary={"model": settings.OLLAMA_CHAT_MODEL, "provider": "ollama", "temperature": 0.2, "num_ctx": 4096},
+            output_summary={"response_chars": len(answer) if isinstance(answer, str) else 0, "response_preview": (answer or "")[:400]},
+        )
 
     except Exception:
+        llm_ms = (time.perf_counter() - llm_started) * 1000
+        record_stage(
+            stage="llm",
+            name="ollama_policy_generation",
+            status="error",
+            duration_ms=llm_ms,
+            error="Policy answer generation failed.",
+        )
         logger.exception(
             "Policy answer generation failed. "
             "Question processing could not be completed."
@@ -415,6 +506,34 @@ def generate_policy_answer(question: str, k: int = 3) -> dict:
             "title": matching_document.metadata.get("title"),
             "page_number": page_number,
         })
+
+    selected_candidates = [c for c in candidates if c["status"] == "selected"]
+    record_rag_pipeline({
+        "original_query": question.strip(),
+        "retrieval_query": question.strip(),
+        "retrieval_method": "vector_similarity (ChromaDB)",
+        "embedding_model": settings.OLLAMA_EMBEDDING_MODEL,
+        "reranker_model": None,
+        "hybrid_used": False,
+        "threshold": 0.50,
+        "counts": {
+            "vector": len(candidates),
+            "bm25": 0,
+            "hybrid": 0,
+            "reranked": 0,
+            "selected": len(selected_candidates),
+        },
+        "candidates": candidates,
+        "sources": sources,
+        "generation_status": "success",
+        "citation_validation": {
+            "is_valid": True,
+            "valid_citations": [list(x) for x in sorted(citation_result["valid_citations"])],
+            "invalid_citations": [],
+            "malformed_citations": [],
+        },
+        "context_size_chars": len(context),
+    })
 
     return {
         "answer": answer,

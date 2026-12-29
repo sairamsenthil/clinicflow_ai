@@ -114,6 +114,20 @@ export interface AvailabilitySlotResponse {
   end_at: string;
 }
 
+export interface DoctorResponse {
+  doctor_id: string;
+  doctor_name: string;
+  qualification: string | null;
+  specialisation: string | null;
+  appointment_duration_minutes: number;
+}
+
+export interface SpecialisationResponse {
+  specialisation_id: string;
+  name: string;
+  description: string | null;
+}
+
 export interface WorkflowStartResponse {
   thread_id: string;
   confirmation_status: ConfirmationStatus;

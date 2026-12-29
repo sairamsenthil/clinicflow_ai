@@ -28,6 +28,10 @@ const pageTitles: Record<string, { title: string; subtitle: string }> = {
     title: "Settings",
     subtitle: "Profile, clinic context, and local preferences",
   },
+  "/observability": {
+    title: "Observability",
+    subtitle: "Execution traces, RAG inspection, and system health",
+  },
 };
 
 export function Topbar({ onOpenMobileNav }: { onOpenMobileNav: () => void }) {

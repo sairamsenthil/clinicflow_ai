@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
+  Activity,
   CalendarDays,
   LayoutDashboard,
   LogOut,
@@ -22,6 +23,7 @@ const navItems = [
   { href: "/assistant", label: "AI Receptionist", icon: Sparkles },
   { href: "/doctors", label: "Doctors", icon: Stethoscope },
   { href: "/appointments", label: "Appointments", icon: CalendarDays },
+  { href: "/observability", label: "Observability", icon: Activity },
 ];
 
 export interface SidebarProps {

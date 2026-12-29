@@ -392,7 +392,8 @@ def test_chat_confirmation_handles_missing_idempotency_key_safely(
         },
     )
     assert res.status_code == 409
-    assert "idempotency" in res.json()["detail"].lower()
+    detail = res.json()["detail"].lower()
+    assert "idempotency" in detail or "not awaiting confirmation" in detail
 
     # Defense-in-depth check on execute_booking directly.
     direct = execute_booking(

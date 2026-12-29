@@ -1,9 +1,12 @@
 
+import inspect
+import time
 from typing import Literal
 
 from langgraph.graph import StateGraph, START, END
 from app.agent.state import ReceptionistState, ReceptionistContext
 from app.db.session import SessionLocal
+from app.services.observability.trace_store import record_stage
 from app.agent.nodes import (
     classify_intent,
     execute_booking,
@@ -11,6 +14,8 @@ from app.agent.nodes import (
     policy_response,
     doctor_search_response,
     availability_response,
+    appointment_history_response,
+    security_refusal_response,
     prepare_booking_confirmation,
     validate_requested_slot,
     request_booking_confirmation,
@@ -30,12 +35,17 @@ def route_by_intent(
     "clinic",
     "doctor",
     "availability",
+    "history",
     "booking",
     "rescheduling",
     "cancellation",
+    "security_refusal",
     "general",
 ]:
     intent = state["intent"]
+
+    if intent == "security_refusal":
+        return "security_refusal"
 
     if intent == "policy_question":
         return "policy"
@@ -48,6 +58,9 @@ def route_by_intent(
 
     if intent == "check_availability":
         return "availability"
+
+    if intent == "appointment_history":
+        return "history"
 
     if intent == "book_appointment":
         return "booking"
@@ -97,6 +110,87 @@ def route_after_rescheduling_confirmation(state: ReceptionistState):
         return "execute_rescheduling"
     return "end"
 
+def _summarize_state(state: dict | None) -> dict:
+    if not isinstance(state, dict):
+        return {}
+    keys = (
+        "intent",
+        "doctor_name",
+        "doctor_id",
+        "specialisation_name",
+        "appointment_date",
+        "appointment_start_at",
+        "appointment_end_at",
+        "appointment_id",
+        "slot_available",
+        "workflow_action",
+        "requires_confirmation",
+        "confirmation_status",
+        "appointment_created",
+        "error",
+    )
+    return {k: state[k] for k in keys if k in state and state[k] is not None}
+
+
+def _instrument_node(name: str, fn):
+    if inspect.iscoroutinefunction(fn):
+        async def _async_wrapper(state, *args, **kwargs):
+            started = time.perf_counter()
+            try:
+                out = await fn(state, *args, **kwargs)
+                ms = (time.perf_counter() - started) * 1000
+                record_stage(
+                    stage="node",
+                    name=name,
+                    status="error" if (isinstance(out, dict) and out.get("error")) else "ok",
+                    duration_ms=ms,
+                    input_summary=_summarize_state(state),
+                    output_summary=_summarize_state(out),
+                    error=out.get("error") if isinstance(out, dict) else None,
+                )
+                return out
+            except Exception as exc:
+                ms = (time.perf_counter() - started) * 1000
+                record_stage(
+                    stage="node",
+                    name=name,
+                    status="error",
+                    duration_ms=ms,
+                    input_summary=_summarize_state(state),
+                    error=type(exc).__name__,
+                )
+                raise
+        return _async_wrapper
+
+    def _sync_wrapper(state, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            out = fn(state, *args, **kwargs)
+            ms = (time.perf_counter() - started) * 1000
+            record_stage(
+                stage="node",
+                name=name,
+                status="error" if (isinstance(out, dict) and out.get("error")) else "ok",
+                duration_ms=ms,
+                input_summary=_summarize_state(state),
+                output_summary=_summarize_state(out),
+                error=out.get("error") if isinstance(out, dict) else None,
+            )
+            return out
+        except Exception as exc:
+            ms = (time.perf_counter() - started) * 1000
+            record_stage(
+                stage="node",
+                name=name,
+                status="error",
+                duration_ms=ms,
+                input_summary=_summarize_state(state),
+                error=type(exc).__name__,
+            )
+            raise
+    return _sync_wrapper
+
+
 def build_receptionist_graph(
     checkpointer=None,
     session_factory=SessionLocal,
@@ -107,24 +201,69 @@ def build_receptionist_graph(
     context_schema=ReceptionistContext,
 )
 
-    workflow.add_node("classify_intent", classify_intent)
-    workflow.add_node("general_response", general_response)
-    workflow.add_node("policy_response", policy_response)
-    workflow.add_node("doctor_search_response", doctor_search_response)
-    workflow.add_node("availability_response", availability_response)
-    workflow.add_node("prepare_booking_confirmation",prepare_booking_confirmation)
+    workflow.add_node("classify_intent", _instrument_node("classify_intent", classify_intent))
+    workflow.add_node("general_response", _instrument_node("general_response", general_response))
+    workflow.add_node("policy_response", _instrument_node("policy_response", policy_response))
     workflow.add_node(
-        "validate_requested_slot",
-        lambda state: validate_requested_slot(
-            state,
-            session_factory=session_factory,
-            
+        "doctor_search_response",
+        _instrument_node(
+            "doctor_search_response",
+            lambda state: doctor_search_response(
+                state,
+                session_factory=session_factory,
+            ),
         ),
     )
-    workflow.add_node("request_booking_confirmation",request_booking_confirmation)
-    workflow.add_node("clinic_information_response",clinic_information_response)
-    workflow.add_node("execute_booking", lambda state: execute_booking(state,session_factory=session_factory),
-)
+    workflow.add_node(
+        "availability_response",
+        _instrument_node(
+            "availability_response",
+            lambda state: availability_response(
+                state,
+                session_factory=session_factory,
+            ),
+        ),
+    )
+    workflow.add_node(
+        "appointment_history_response",
+        _instrument_node(
+            "appointment_history_response",
+            lambda state: appointment_history_response(
+                state,
+                session_factory=session_factory,
+            ),
+        ),
+    )
+    workflow.add_node("security_refusal_response", _instrument_node("security_refusal_response", security_refusal_response))
+    workflow.add_node(
+        "prepare_booking_confirmation",
+        _instrument_node(
+            "prepare_booking_confirmation",
+            lambda state: prepare_booking_confirmation(
+                state,
+                session_factory=session_factory,
+            ),
+        ),
+    )
+    workflow.add_node(
+        "validate_requested_slot",
+        _instrument_node(
+            "validate_requested_slot",
+            lambda state: validate_requested_slot(
+                state,
+                session_factory=session_factory,
+            ),
+        ),
+    )
+    workflow.add_node("request_booking_confirmation", _instrument_node("request_booking_confirmation", request_booking_confirmation))
+    workflow.add_node("clinic_information_response", _instrument_node("clinic_information_response", clinic_information_response))
+    workflow.add_node(
+        "execute_booking",
+        _instrument_node(
+            "execute_booking",
+            lambda state: execute_booking(state, session_factory=session_factory),
+        ),
+    )
     workflow.add_node(
     "prepare_cancellation_confirmation",
     lambda state: prepare_cancellation_confirmation(
@@ -172,9 +311,11 @@ def build_receptionist_graph(
             "policy": "policy_response",
             "doctor": "doctor_search_response",
             "availability": "availability_response",
+            "history": "appointment_history_response",
             "booking": "prepare_booking_confirmation",
             "rescheduling": "prepare_rescheduling_confirmation",
             "cancellation": "prepare_cancellation_confirmation",
+            "security_refusal": "security_refusal_response",
             "general": "general_response",
             "clinic": "clinic_information_response",
         },
@@ -184,6 +325,8 @@ def build_receptionist_graph(
     workflow.add_edge("general_response", END)
     workflow.add_edge("doctor_search_response", END)
     workflow.add_edge("availability_response", END)
+    workflow.add_edge("appointment_history_response", END)
+    workflow.add_edge("security_refusal_response", END)
     workflow.add_edge("clinic_information_response", END)
 
     workflow.add_edge(
@@ -255,6 +398,7 @@ def build_receptionist_graph(
     },
 )
 
+    workflow.add_edge("execute_booking", END)
     workflow.add_edge("execute_rescheduling", END)
 
     workflow.add_edge("execute_cancellation", END)

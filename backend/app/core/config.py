@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     # Authentication / JWT
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
-    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 180
+    # JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 180
     JWT_ISSUER: str = "clinicflow-ai"
 
     # Local AI inference

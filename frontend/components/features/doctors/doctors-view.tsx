@@ -1,336 +1,277 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import {
-  ArrowUpRight,
-  BookmarkPlus,
-  Calendar,
+  CalendarPlus,
+  Clock,
+  GraduationCap,
+  RefreshCw,
   Search,
   Sparkles,
   Stethoscope,
-  Trash2,
+  X,
 } from "lucide-react";
 import { useAuth } from "@/components/features/auth/auth-provider";
-import { useAvailability } from "@/hooks/use-availability";
-import { useSavedDoctors } from "@/hooks/use-saved-doctors";
+import { useDoctors } from "@/hooks/use-doctors";
 import { useToast } from "@/components/ui/toast";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
-import { SlotPicker } from "@/components/features/doctors/slot-picker";
-import { SPECIALISATION_DISCOVERY_ITEMS } from "@/lib/constants";
-import { getTodayDateInputValue, shortId } from "@/lib/format";
-import { isValidUuid } from "@/lib/utils";
-import type { AvailabilitySlotResponse } from "@/lib/types";
+import { Avatar } from "@/components/ui/avatar";
+import { Skeleton } from "@/components/ui/skeleton";
+import { EmptyState } from "@/components/ui/empty-state";
+import { DoctorBookingDialog } from "@/components/features/doctors/doctor-booking-dialog";
+import type { DoctorResponse } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 export function DoctorsView() {
   const { user } = useAuth();
   const { toast } = useToast();
-  const { doctors, upsertDoctor, removeDoctor } = useSavedDoctors(
-    user?.clinic_id
+  const isPatient = user?.role === "patient";
+
+  const { doctors, specialisations, loading, error, refresh } = useDoctors(
+    Boolean(user)
   );
-  const { slots, loading, error, searched, fetchSlots, reset } =
-    useAvailability();
 
-  const [doctorSearchQuery, setDoctorSearchQuery] = useState("");
-  const [doctorId, setDoctorId] = useState("");
-  const [date, setDate] = useState("");
-  const [selectedSlot, setSelectedSlot] =
-    useState<AvailabilitySlotResponse | null>(null);
+  const [query, setQuery] = useState("");
+  const [selectedSpecialisation, setSelectedSpecialisation] =
+    useState<string>("all");
+  const [bookingDoctor, setBookingDoctor] = useState<DoctorResponse | null>(
+    null
+  );
 
-  const [saveLabel, setSaveLabel] = useState("");
-  const [saveSpec, setSaveSpec] = useState("");
-  const [saveId, setSaveId] = useState("");
-
-  useEffect(() => {
-    const id = window.requestAnimationFrame(() =>
-      setDate(getTodayDateInputValue())
-    );
-    return () => window.cancelAnimationFrame(id);
-  }, []);
-
-  function handleSaveDoctor(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!saveLabel.trim() || !isValidUuid(saveId)) {
-      toast({
-        title: "Invalid doctor entry",
-        description: "Provide a doctor name and a valid Doctor UUID.",
-        variant: "error",
-      });
-      return;
-    }
-    upsertDoctor({
-      id: saveId.trim(),
-      label: saveLabel.trim(),
-      specialisation: saveSpec.trim() || undefined,
+  const filteredDoctors = useMemo(() => {
+    const normalizedQuery = query.trim().toLowerCase();
+    return doctors.filter((doctor) => {
+      const matchesSpec =
+        selectedSpecialisation === "all" ||
+        (doctor.specialisation ?? "").toLowerCase() ===
+          selectedSpecialisation.toLowerCase();
+      if (!matchesSpec) return false;
+      if (!normalizedQuery) return true;
+      return (
+        doctor.doctor_name.toLowerCase().includes(normalizedQuery) ||
+        (doctor.specialisation ?? "").toLowerCase().includes(normalizedQuery) ||
+        (doctor.qualification ?? "").toLowerCase().includes(normalizedQuery)
+      );
     });
-    setSaveLabel("");
-    setSaveSpec("");
-    setSaveId("");
-    toast({
-      title: "Doctor saved locally",
-      description: "Quick-select enabled for availability checks and bookings.",
-      variant: "success",
-    });
-  }
+  }, [doctors, query, selectedSpecialisation]);
+
+  const hasFilters = Boolean(query.trim()) || selectedSpecialisation !== "all";
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6 p-5 lg:p-6">
-      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
+    <div className="mx-auto max-w-6xl space-y-5 p-5 lg:p-6">
+      {/* Header */}
+      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>
           <h2 className="text-xl font-semibold tracking-tight text-slate-900">
-            Find doctors &amp; check availability
+            Doctors
           </h2>
           <p className="mt-1 text-sm text-slate-500">
-            Discover active specialists through the AI Receptionist or check
-            real-time open slots using a Doctor ID.
+            Browse active clinic specialists, pick a date and time, and book
+            directly.
           </p>
         </div>
-        <Link href="/assistant?prompt=Which%20doctors%20are%20available%20at%20SmileCare%20Dental%20Clinic%3F">
-          <Button size="sm" variant="primary">
-            <Sparkles className="h-3.5 w-3.5" />
-            Ask AI to list doctors
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => void refresh()}
+            disabled={loading}
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
+            />
+            Refresh
           </Button>
-        </Link>
+          <Link href="/assistant">
+            <Button size="sm" variant="ghost">
+              <Sparkles className="h-3.5 w-3.5 text-teal-700" />
+              Need help choosing?
+            </Button>
+          </Link>
+        </div>
       </div>
 
-      <Alert variant="info" title="Live backend mode">
-        Doctor directory search currently runs through the AI Receptionist API.
-        No fabricated placeholder doctors are shown — every slot check below
-        queries your live PostgreSQL availability endpoint.
-      </Alert>
+      {!isPatient && user && (
+        <Alert variant="warning" title="Patient access required for booking">
+          Signed in with role <strong>{user.role}</strong>. You can browse
+          doctors here, but booking requires a patient account.
+        </Alert>
+      )}
 
-      {/* AI-assisted specialist search bar */}
+      {error && <Alert variant="error">{error}</Alert>}
+
+      {/* Search + Specialisation filters */}
       <Card>
-        <CardContent className="p-4">
-          <form
-            action="/assistant"
-            className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
-          >
+        <CardContent className="space-y-3.5 p-4">
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
             <div className="relative flex-1">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <Input
-                name="prompt"
-                value={doctorSearchQuery}
-                onChange={(e) => setDoctorSearchQuery(e.target.value)}
-                placeholder="Search by specialisation or doctor name (e.g. Find an Orthodontist)"
-                className="h-10 pl-9"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search doctors by name, specialisation, or qualification…"
+                className="h-10 pl-9 pr-9"
               />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  aria-label="Clear search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
-            <Button type="submit" size="lg">
-              <Sparkles className="h-4 w-4" />
-              Search via AI
-            </Button>
-          </form>
+            <span className="text-xs text-slate-500 tabular-nums shrink-0">
+              {loading
+                ? "Loading…"
+                : `${filteredDoctors.length} doctor${filteredDoctors.length === 1 ? "" : "s"}`}
+            </span>
+          </div>
+
+          {specialisations.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSelectedSpecialisation("all")}
+                className={cn(
+                  "rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                  selectedSpecialisation === "all"
+                    ? "border-teal-700 bg-teal-700 text-white"
+                    : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50"
+                )}
+              >
+                All specialisations
+              </button>
+              {specialisations.map((spec) => {
+                const active =
+                  selectedSpecialisation.toLowerCase() ===
+                  spec.name.toLowerCase();
+                return (
+                  <button
+                    key={spec.specialisation_id}
+                    type="button"
+                    onClick={() => setSelectedSpecialisation(spec.name)}
+                    className={cn(
+                      "rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                      active
+                        ? "border-teal-700 bg-teal-700 text-white"
+                        : "border-slate-200 bg-white text-slate-600 hover:border-teal-300 hover:bg-teal-50/50 hover:text-teal-800"
+                    )}
+                  >
+                    {spec.name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </CardContent>
       </Card>
 
-      {/* Practo-style specialisation discovery cards */}
-      <div className="space-y-3">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-          Browse by dental specialisation
-        </h3>
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {SPECIALISATION_DISCOVERY_ITEMS.map((item) => (
-            <Link
-              key={item.id}
-              href={`/assistant?prompt=${encodeURIComponent(item.prompt)}`}
-              className="group flex flex-col justify-between rounded-xl border border-slate-200/90 bg-white p-4 shadow-xs transition-all duration-150 hover:border-teal-300 hover:bg-teal-50/30"
-            >
-              <div>
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-teal-50 text-teal-700">
-                    <Stethoscope className="h-4 w-4" />
-                  </div>
-                  <ArrowUpRight className="h-4 w-4 text-slate-300 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-teal-700" />
-                </div>
-                <p className="mt-3 text-sm font-semibold text-slate-900 group-hover:text-teal-800">
-                  {item.name}
-                </p>
-                <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                  {item.summary}
-                </p>
-              </div>
-              <span className="mt-3 text-[11px] font-medium text-teal-700">
-                Ask AI Receptionist →
-              </span>
-            </Link>
-          ))}
+      {/* Doctors list */}
+      {loading ? (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <Skeleton className="h-48 rounded-xl" />
+          <Skeleton className="h-48 rounded-xl" />
+          <Skeleton className="h-48 rounded-xl" />
         </div>
-      </div>
-
-      {/* Live availability lookup + saved doctors */}
-      <div className="grid gap-5 lg:grid-cols-5">
-        <Card className="lg:col-span-3">
-          <CardHeader>
-            <CardTitle>Live availability lookup</CardTitle>
-            <CardDescription>
-              Calls <code className="font-mono text-[11px]">GET /api/v1/appointments/availability</code> directly.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="lookup-doctor-id"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  Doctor UUID
-                </label>
-                <Input
-                  id="lookup-doctor-id"
-                  value={doctorId}
-                  onChange={(e) => {
-                    setDoctorId(e.target.value);
-                    setSelectedSlot(null);
-                  }}
-                  placeholder="Paste Doctor UUID"
-                  className="font-mono text-xs"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="lookup-date"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  Date
-                </label>
-                <div className="relative">
-                  <Calendar className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                  <Input
-                    id="lookup-date"
-                    type="date"
-                    value={date}
-                    onChange={(e) => {
-                      setDate(e.target.value);
-                      setSelectedSlot(null);
-                    }}
-                    className="pl-8"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
+      ) : filteredDoctors.length === 0 ? (
+        <EmptyState
+          icon={<Stethoscope className="h-5 w-5" />}
+          title={hasFilters ? "No matching doctors found" : "No active doctors"}
+          description={
+            hasFilters
+              ? "Try clearing your search term or selecting a different specialisation."
+              : "No active doctors are currently listed for this clinic."
+          }
+          action={
+            hasFilters ? (
               <Button
+                size="sm"
                 variant="secondary"
-                loading={loading}
                 onClick={() => {
-                  setSelectedSlot(null);
-                  void fetchSlots(doctorId, date);
+                  setQuery("");
+                  setSelectedSpecialisation("all");
                 }}
               >
-                <Search className="h-3.5 w-3.5" />
-                Check available slots
+                Clear filters
               </Button>
-              {isValidUuid(doctorId) && (
-                <Link
-                  href={`/appointments?book=1&doctor=${encodeURIComponent(doctorId.trim())}`}
-                >
-                  <Button variant="primary">Book with this doctor</Button>
-                </Link>
-              )}
-            </div>
-
-            {error && <Alert variant="error">{error}</Alert>}
-
-            <SlotPicker
-              slots={slots}
-              loading={loading}
-              searched={searched}
-              selectedSlot={selectedSlot}
-              onSelect={setSelectedSlot}
-            />
-          </CardContent>
-        </Card>
-
-        <Card className="lg:col-span-2">
-          <CardHeader>
-            <CardTitle>Saved doctor bookmarks</CardTitle>
-            <CardDescription>
-              Save Doctor UUIDs locally so names display across your dashboard
-              and appointments.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <form onSubmit={handleSaveDoctor} className="space-y-2.5">
-              <Input
-                value={saveLabel}
-                onChange={(e) => setSaveLabel(e.target.value)}
-                placeholder="Display name (e.g. Dr. Mehta)"
-              />
-              <Input
-                value={saveSpec}
-                onChange={(e) => setSaveSpec(e.target.value)}
-                placeholder="Specialisation (optional)"
-              />
-              <Input
-                value={saveId}
-                onChange={(e) => setSaveId(e.target.value)}
-                placeholder="Doctor UUID"
-                className="font-mono text-xs"
-              />
-              <Button type="submit" size="sm" variant="secondary" className="w-full">
-                <BookmarkPlus className="h-3.5 w-3.5" />
-                Save bookmark
-              </Button>
-            </form>
-
-            {doctors.length > 0 && (
-              <div className="divide-y divide-slate-100 rounded-lg border border-slate-200">
-                {doctors.map((doc) => (
-                  <div
-                    key={doc.id}
-                    className="flex items-center justify-between gap-2 px-3 py-2.5"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDoctorId(doc.id);
-                        setSelectedSlot(null);
-                        reset();
-                      }}
-                      className="min-w-0 flex-1 text-left"
-                    >
-                      <p className="truncate text-xs font-medium text-slate-900 hover:text-teal-700">
-                        {doc.label}
-                      </p>
-                      <div className="mt-0.5 flex items-center gap-1.5">
-                        {doc.specialisation && (
-                          <Badge variant="brand" className="px-1.5 py-0 text-[10px]">
-                            {doc.specialisation}
-                          </Badge>
-                        )}
-                        <span className="font-mono text-[10px] text-slate-400">
-                          {shortId(doc.id)}
-                        </span>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => removeDoctor(doc.id)}
-                      aria-label="Remove saved doctor"
-                      className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {filteredDoctors.map((doctor) => (
+            <Card
+              key={doctor.doctor_id}
+              className="flex flex-col justify-between transition-all duration-150 hover:border-teal-300 hover:shadow-sm"
+            >
+              <CardContent className="space-y-4 p-5">
+                <div className="flex items-start gap-3">
+                  <Avatar name={doctor.doctor_name} size="lg" />
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-sm font-semibold tracking-tight text-slate-900 leading-snug">
+                      {doctor.doctor_name}
+                    </h3>
+                    {doctor.specialisation && (
+                      <Badge variant="brand" className="mt-1.5">
+                        {doctor.specialisation}
+                      </Badge>
+                    )}
                   </div>
-                ))}
+                </div>
+
+                <div className="space-y-1.5 border-t border-slate-100 pt-3 text-xs text-slate-600">
+                  <div className="flex items-center gap-2">
+                    <GraduationCap className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                    <span className="truncate">
+                      {doctor.qualification || "Qualification not listed"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Clock className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                    <span className="tabular-nums">
+                      {doctor.appointment_duration_minutes} minute consultation
+                    </span>
+                  </div>
+                </div>
+              </CardContent>
+
+              <div className="border-t border-slate-100 bg-slate-50/60 px-5 py-3">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  className="w-full"
+                  disabled={!isPatient}
+                  onClick={() => setBookingDoctor(doctor)}
+                >
+                  <CalendarPlus className="h-3.5 w-3.5" />
+                  Book appointment
+                </Button>
               </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      <DoctorBookingDialog
+        doctor={bookingDoctor}
+        onClose={() => setBookingDoctor(null)}
+        onBooked={() => {
+          toast({
+            title: "Appointment booked",
+            description: "Your appointment has been confirmed directly.",
+            variant: "success",
+          });
+        }}
+      />
     </div>
   );
 }

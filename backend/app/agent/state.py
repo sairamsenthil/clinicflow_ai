@@ -19,9 +19,11 @@ class ReceptionistState(TypedDict):
         "clinic_information",
         "find_doctor",
         "check_availability",
+        "appointment_history",
         "book_appointment",
         "reschedule_appointment",
         "cancel_appointment",
+        "security_refusal",
         "general_query",
         "unknown",
     ]

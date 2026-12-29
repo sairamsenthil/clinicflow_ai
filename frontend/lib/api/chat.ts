@@ -14,7 +14,7 @@ export function sendChatMessage(payload: ChatRequest): Promise<ChatResponse> {
 }
 
 export function confirmChatAction(
-  payload: ChatConfirmationRequest
+  payload: ChatConfirmationRequest,
 ): Promise<ChatResponse> {
   return apiRequest<ChatResponse>("/api/v1/chat/confirmation", {
     method: "POST",

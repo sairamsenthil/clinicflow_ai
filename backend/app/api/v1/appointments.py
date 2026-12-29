@@ -31,13 +31,6 @@ router = APIRouter(
 
 class BookingConfirmationRequest(BaseModel):
     confirmed: bool
-    doctor_name: str
-    doctor_qualification: str | None = None
-    specialisation_name: str
-    clinic_name: str
-    clinic_address: str | None = None
-    clinic_phone: str | None = None
-    clinic_email: str | None = None
 
 
 @router.post(

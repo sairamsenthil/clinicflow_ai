@@ -33,7 +33,6 @@ import {
   formatDate,
   formatTimeRange,
   getDurationMinutes,
-  shortId,
 } from "@/lib/format";
 
 type FilterTab = "upcoming" | "past" | "cancelled";
