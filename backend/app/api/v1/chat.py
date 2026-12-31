@@ -173,12 +173,49 @@ async def chat(
         )
 
         if pending_node is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "A previous action is awaiting confirmation. "
-                    "Please confirm or decline it before sending another message."
+            pending_values = snapshot.values or {}
+
+            reminder = (
+                "You have a previous appointment action awaiting confirmation.\n\n"
+                "Please confirm or decline the previous appointment before "
+                "we process your new request.\n\n"
+                "Your previous appointment proposal is still pending. "
+                "Once you resolve it, please send your new date or time again."
+            )
+
+            trace_store.add_step(
+                trace,
+                name="pending_confirmation_reminder",
+                status="ok",
+                output_summary={
+                    "pending_node": pending_node,
+                    "action": pending_values.get("workflow_action"),
+                },
+            )
+
+            trace_store.finish_trace(
+                trace,
+                status="ok",
+                total_duration_ms=(
+                    time.perf_counter() - request_started
+                ) * 1000,
+                result={
+                    "response": reminder,
+                    "pending_confirmation": True,
+                },
+            )
+
+            return ChatResponse(
+                conversation_id=conversation_id,
+                response=reminder,
+                requires_confirmation=True,
+                confirmation_status=(
+                    pending_values.get("confirmation_status")
+                    or "pending"
                 ),
+                workflow_action=pending_values.get("workflow_action"),
+                appointment_created=False,
+                interrupted=True,
             )
 
         # Reset transient terminal flags on every new ordinary turn while

@@ -166,3 +166,17 @@ body {
 .cf-typing-dot:nth-child(3) {
   animation-delay: 0.32s;
 }
+
+@keyframes cf-edge-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.cf-edge-animated {
+  stroke-dasharray: 6 6;
+  animation: cf-edge-flow 0.7s linear infinite;
+}

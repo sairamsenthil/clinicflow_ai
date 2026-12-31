@@ -9,6 +9,8 @@ from app.agent.nodes import (
     prepare_rescheduling_confirmation,
     validate_requested_slot,
 )
+from types import SimpleNamespace
+from app.agent.nodes import classify_intent
 from langgraph.types import Command
 
 from app.models.appointments.appointment import Appointment
@@ -1169,3 +1171,158 @@ async def test_booking_workflow_stops_without_interrupt_when_slot_unavailable(
         .count()
         == 1
     )
+
+def test_booking_context_preserved_across_doctor_date_and_time_followups():
+    llm_results = [
+        SimpleNamespace(
+            intent="book_appointment",
+            doctor_name="Dr. Arun Kumar",
+            specialisation_name=None,
+            appointment_id=None,
+            appointment_date=None,
+            appointment_start_at=None,
+            preferred_time_start=None,
+            preferred_time_end=None,
+        ),
+        SimpleNamespace(
+            intent="book_appointment",
+            doctor_name=None,
+            specialisation_name=None,
+            appointment_id=None,
+            appointment_date="2027-01-02",
+            appointment_start_at=None,
+            preferred_time_start=None,
+            preferred_time_end=None,
+        ),
+        SimpleNamespace(
+            intent="book_appointment",
+            doctor_name=None,
+            specialisation_name=None,
+            appointment_id=None,
+            appointment_date=None,
+            appointment_start_at=None,
+            preferred_time_start="14:00",
+            preferred_time_end=None,
+        ),
+    ]
+
+    with patch("app.agent.nodes.get_llm") as mock_get_llm:
+        mock_llm = mock_get_llm.return_value.with_structured_output.return_value
+        mock_llm.invoke.side_effect = llm_results
+
+        state = {
+            "intent": None,
+            "user_message": "I want to book with Dr. Arun Kumar.",
+            "doctor_name": None,
+            "doctor_id": None,
+            "specialisation_name": None,
+            "appointment_id": None,
+            "appointment_date": None,
+            "appointment_start_at": None,
+            "appointment_end_at": None,
+            "preferred_time_start": None,
+            "preferred_time_end": None,
+            "workflow_action": None,
+            "appointment_created": False,
+        }
+
+        for message in [
+            "I want to book with Dr. Arun Kumar.",
+            "2 January 2027",
+            "afternoon at 2.00 pm",
+        ]:
+            state["user_message"] = message
+            result = classify_intent(state)
+            state.update(result)
+
+    assert state["intent"] == "book_appointment"
+    assert state["doctor_name"] == "Dr. Arun Kumar"
+    assert state["appointment_date"] == "2027-01-02"
+    assert state["preferred_time_start"] == "14:00"
+    assert state["appointment_start_at"] == "2027-01-02T14:00:00+05:30"
+
+def test_afternoon_window_does_not_create_exact_appointment_time():
+    llm_result = SimpleNamespace(
+        intent="book_appointment",
+        doctor_name=None,
+        specialisation_name=None,
+        appointment_id=None,
+        appointment_date=None,
+        appointment_start_at=None,
+        preferred_time_start="13:00",
+        preferred_time_end="17:00",
+    )
+
+    state = {
+        "intent": "book_appointment",
+        "user_message": "afternoon",
+        "doctor_name": "Dr. Arun Kumar",
+        "doctor_id": None,
+        "specialisation_name": "General Dentistry",
+        "appointment_id": None,
+        "appointment_date": "2027-01-02",
+        "appointment_start_at": None,
+        "appointment_end_at": None,
+        "preferred_time_start": None,
+        "preferred_time_end": None,
+        "workflow_action": None,
+        "appointment_created": False,
+    }
+
+    with patch("app.agent.nodes.get_llm") as mock_get_llm:
+        mock_llm = (
+            mock_get_llm.return_value
+            .with_structured_output.return_value
+        )
+        mock_llm.invoke.return_value = llm_result
+
+        result = classify_intent(state)
+
+    assert result["intent"] == "book_appointment"
+    assert result["appointment_date"] == "2027-01-02"
+    assert result["preferred_time_start"] == "13:00"
+    assert result["preferred_time_end"] == "17:00"
+    assert result["appointment_start_at"] is None
+
+
+def test_booking_context_preserved_when_user_provides_date_only():
+    llm_result = SimpleNamespace(
+        intent="general",
+        doctor_name=None,
+        specialisation_name=None,
+        appointment_id=None,
+        appointment_date="2027-01-02",
+        appointment_start_at=None,
+        preferred_time_start=None,
+        preferred_time_end=None,
+    )
+
+    state = {
+        "intent": "book_appointment",
+        "user_message": "2 January 2027",
+        "doctor_name": "Dr. Arun Kumar",
+        "doctor_id": None,
+        "specialisation_name": "General Dentistry",
+        "appointment_id": None,
+        "appointment_date": None,
+        "appointment_start_at": None,
+        "appointment_end_at": None,
+        "preferred_time_start": None,
+        "preferred_time_end": None,
+        "workflow_action": None,
+        "appointment_created": False,
+    }
+
+    with patch("app.agent.nodes.get_llm") as mock_get_llm:
+        mock_llm = (
+            mock_get_llm.return_value
+            .with_structured_output.return_value
+        )
+        mock_llm.invoke.return_value = llm_result
+
+        result = classify_intent(state)
+
+    assert result["intent"] == "book_appointment"
+    assert result["doctor_name"] == "Dr. Arun Kumar"
+    assert result["appointment_date"] == "2027-01-02"
+    assert result["appointment_start_at"] is None

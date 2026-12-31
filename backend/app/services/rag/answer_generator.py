@@ -48,69 +48,6 @@ def extract_citations(answer: str) -> set[tuple[str, int]]:
         for document_id, page_number in matches
     }
 
-
-
-def validate_citations(
-    answer: str,
-    documents: list,
-) -> dict:
-    """
-    Validate citation format and verify that every citation
-    references a document/page present in the retrieved context.
-    """
-
-    citation_marker_pattern = re.compile(
-        r"\[Source:[^\]]*(?:\]|$)",
-        flags=re.IGNORECASE,
-    )
-
-    valid_format_pattern = re.compile(
-        r"\[Source:\s*(DOC-\d+)\s*\|\s*Page:\s*(\d+)\s*\]",
-        flags=re.IGNORECASE,
-    )
-
-    citation_markers = citation_marker_pattern.findall(answer)
-
-    malformed_citations = [
-        marker
-        for marker in citation_markers
-        if not valid_format_pattern.fullmatch(marker)
-    ]
-
-    cited_sources = extract_citations(answer)
-
-    available_sources = {
-        (
-            str(document.metadata.get("document_id", "")).upper(),
-            int(document.metadata["page_number"]),
-        )
-        for document in documents
-        if (
-            document.metadata.get("document_id")
-            and document.metadata.get("page_number") is not None
-        )
-    }
-
-    valid_citations = cited_sources.intersection(available_sources)
-    invalid_citations = cited_sources.difference(available_sources)
-
-    is_valid = (
-        bool(citation_markers)
-        and not malformed_citations
-        and not invalid_citations
-        and bool(valid_citations)
-    )
-
-    return {
-        "is_valid": is_valid,
-        "valid_citations": valid_citations,
-        "invalid_citations": invalid_citations,
-        "malformed_citations": malformed_citations,
-    }
-
-
-
-
 def validate_citations(
     answer: str,
     documents: list,

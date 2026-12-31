@@ -64,29 +64,28 @@ export function useAppointments(enabled = true) {
   const book = useCallback(
     async (payload: AppointmentCreateRequest, idempotencyKey?: string) => {
       const created = await apiCreate(payload, idempotencyKey);
-      setAppointments((prev) => [created, ...prev]);
+      await fetchAppointments();
       return created;
     },
-    []
+    [fetchAppointments]
   );
 
-  const cancel = useCallback(async (appointmentId: string) => {
-    const updated = await apiCancel(appointmentId);
-    setAppointments((prev) =>
-      prev.map((item) => (item.id === appointmentId ? updated : item))
-    );
-    return updated;
-  }, []);
+  const cancel = useCallback(
+    async (appointmentId: string) => {
+      const updated = await apiCancel(appointmentId);
+      await fetchAppointments();
+      return updated;
+    },
+    [fetchAppointments]
+  );
 
   const reschedule = useCallback(
     async (appointmentId: string, payload: AppointmentCreateRequest) => {
       const updated = await apiReschedule(appointmentId, payload);
-      setAppointments((prev) =>
-        prev.map((item) => (item.id === appointmentId ? updated : item))
-      );
+      await fetchAppointments();
       return updated;
     },
-    []
+    [fetchAppointments]
   );
 
   return {

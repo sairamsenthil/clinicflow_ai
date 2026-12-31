@@ -9,6 +9,8 @@ from app.agent.graph import build_receptionist_graph
 from langgraph.checkpoint.memory import InMemorySaver
 from app.main import app
 from app.api.v1.dependencies import get_current_user
+from app.models.users.user import User
+from app.models.clinic.clinic import Clinic
 
 def get_future_slot():
     local_now = datetime.now(ZoneInfo("Asia/Kolkata"))
@@ -858,5 +860,113 @@ def test_patient_cannot_reschedule_another_patients_appointment(
         print("RESPONSE:", response.text)
         assert response.status_code == 404
 
+    finally:
+        app.dependency_overrides[get_current_user] = original_override
+
+
+def test_patient_from_another_clinic_cannot_cancel_appointment(
+    api_client, clinic_setup, db_session
+):
+    start_at, end_at = get_future_slot()
+
+    booking_response = api_client.post(
+        "/api/v1/appointments/",
+        headers={"Idempotency-Key": "cross-clinic-cancel-001"},
+        json={
+            "doctor_id": str(clinic_setup["doctor"].id),
+            "start_at": start_at.isoformat(),
+            "end_at": end_at.isoformat(),
+        },
+    )
+
+    assert booking_response.status_code == 201
+    appointment_id = booking_response.json()["id"]
+
+    other_clinic = Clinic(
+        name="Other Dental Clinic",
+        slug=f"other-{uuid4().hex[:8]}",
+        timezone="Asia/Kolkata",
+        is_active=True,
+    )
+    db_session.add(other_clinic)
+    db_session.flush()
+
+    other_patient = User(
+        clinic_id=other_clinic.id,
+        full_name="Other Clinic Patient",
+        email="other-cancel@example.com",
+        password_hash="test-only-password-hash",
+        role="patient",
+        is_active=True,
+    )
+    db_session.add(other_patient)
+    db_session.flush()
+
+    original_override = app.dependency_overrides[get_current_user]
+    app.dependency_overrides[get_current_user] = lambda: other_patient
+
+    try:
+        response = api_client.patch(
+            f"/api/v1/appointments/{appointment_id}/cancel"
+        )
+        assert response.status_code == 404
+    finally:
+        app.dependency_overrides[get_current_user] = original_override
+
+
+def test_patient_from_another_clinic_cannot_reschedule_appointment(
+    api_client, clinic_setup, db_session
+):
+    start_at, end_at = get_future_slot()
+
+    booking_response = api_client.post(
+        "/api/v1/appointments/",
+        headers={"Idempotency-Key": "cross-clinic-reschedule-001"},
+        json={
+            "doctor_id": str(clinic_setup["doctor"].id),
+            "start_at": start_at.isoformat(),
+            "end_at": end_at.isoformat(),
+        },
+    )
+
+    assert booking_response.status_code == 201
+    appointment_id = booking_response.json()["id"]
+
+    other_clinic = Clinic(
+        name="Other Dental Clinic",
+        slug=f"other-{uuid4().hex[:8]}",
+        timezone="Asia/Kolkata",
+        is_active=True,
+    )
+    db_session.add(other_clinic)
+    db_session.flush()
+
+    other_patient = User(
+        clinic_id=other_clinic.id,
+        full_name="Other Clinic Patient",
+        email="other-reschedule@example.com",
+        password_hash="test-only-password-hash",
+        role="patient",
+        is_active=True,
+    )
+    db_session.add(other_patient)
+    db_session.flush()
+
+    original_override = app.dependency_overrides[get_current_user]
+    app.dependency_overrides[get_current_user] = lambda: other_patient
+
+    try:
+        new_start = start_at + timedelta(days=7)
+        new_end = end_at + timedelta(days=7)
+
+        response = api_client.patch(
+            f"/api/v1/appointments/{appointment_id}/reschedule",
+            json={
+                "doctor_id": str(clinic_setup["doctor"].id),
+                "start_at": new_start.isoformat(),
+                "end_at": new_end.isoformat(),
+            },
+        )
+        assert response.status_code == 404
     finally:
         app.dependency_overrides[get_current_user] = original_override

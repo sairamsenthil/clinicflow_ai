@@ -1,8 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
-
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy.orm import Session
@@ -421,3 +420,125 @@ def test_chat_confirmation_handles_missing_idempotency_key_safely(
         .count()
         == 0
     )
+
+
+def test_execute_booking_rejects_unverified_patient(clinic_setup):
+    db = MagicMock()
+    db.scalar.return_value = None
+    session_factory = MagicMock(return_value=db)
+
+    state = {
+        "confirmation_status": "confirmed",
+        "user_id": str(clinic_setup["patient"].id),
+        "clinic_id": str(clinic_setup["clinic"].id),
+        "idempotency_key": str(uuid4()),
+        "tool_result": {
+            "booking_request": {
+                "doctor_id": str(clinic_setup["doctor"].id),
+                "start_at": datetime.now(timezone.utc).isoformat(),
+                "end_at": (
+                    datetime.now(timezone.utc) + timedelta(minutes=30)
+                ).isoformat(),
+            }
+        },
+    }
+
+    result = execute_booking(state, session_factory=session_factory)
+
+    assert result["appointment_created"] is False
+    assert result["confirmation_status"] == "failed"
+    assert result["error"] == (
+        "Patient authentication or clinic validation failed."
+    )
+
+    db.close.assert_called_once()
+
+def test_execute_booking_handles_http_exception(clinic_setup):
+    db = MagicMock()
+    db.scalar.return_value = clinic_setup["patient"]
+    session_factory = MagicMock(return_value=db)
+
+    start_at = datetime.now(timezone.utc) + timedelta(days=2)
+    end_at = start_at + timedelta(minutes=30)
+
+    state = {
+        "confirmation_status": "confirmed",
+        "user_id": str(clinic_setup["patient"].id),
+        "clinic_id": str(clinic_setup["clinic"].id),
+        "idempotency_key": str(uuid4()),
+        "tool_result": {
+            "booking_request": {
+                "doctor_id": str(clinic_setup["doctor"].id),
+                "start_at": start_at.isoformat(),
+                "end_at": end_at.isoformat(),
+            }
+        },
+    }
+
+    create_mock = MagicMock(
+        side_effect=HTTPException(
+            status_code=409,
+            detail="Requested appointment slot is unavailable.",
+        )
+    )
+
+    with patch(
+        "app.agent.nodes.create_appointment",
+        create_mock,
+    ):
+        result = execute_booking(
+            state,
+            session_factory=session_factory,
+        )
+
+    assert create_mock.called
+    assert create_mock.call_count == 1
+    assert result["appointment_created"] is False
+    assert result["confirmation_status"] == "failed"
+    assert result["error"] == "Requested appointment slot is unavailable."
+    assert result["response"] == result["error"]
+
+    db.close.assert_called_once()
+def test_execute_booking_handles_unexpected_exception(clinic_setup):
+    db = MagicMock()
+    db.scalar.return_value = clinic_setup["patient"]
+    session_factory = MagicMock(return_value=db)
+
+    start_at = datetime.now(timezone.utc) + timedelta(days=2)
+    end_at = start_at + timedelta(minutes=30)
+
+    state = {
+        "confirmation_status": "confirmed",
+        "user_id": str(clinic_setup["patient"].id),
+        "clinic_id": str(clinic_setup["clinic"].id),
+        "idempotency_key": str(uuid4()),
+        "tool_result": {
+            "booking_request": {
+                "doctor_id": str(clinic_setup["doctor"].id),
+                "start_at": start_at.isoformat(),
+                "end_at": end_at.isoformat(),
+            }
+        },
+    }
+
+    create_mock = MagicMock(
+        side_effect=RuntimeError("Simulated database failure")
+    )
+
+    with patch(
+        "app.agent.nodes.create_appointment",
+        create_mock,
+    ):
+        result = execute_booking(
+            state,
+            session_factory=session_factory,
+        )
+
+    assert create_mock.called
+    assert create_mock.call_count == 1
+    assert result["appointment_created"] is False
+    assert result["confirmation_status"] == "failed"
+    assert result["error"] == "Unexpected booking execution error."
+    assert "unexpected error" in result["response"].lower()
+
+    db.close.assert_called_once()

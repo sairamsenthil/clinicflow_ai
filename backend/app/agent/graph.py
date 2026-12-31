@@ -133,11 +133,15 @@ def _summarize_state(state: dict | None) -> dict:
 
 
 def _instrument_node(name: str, fn):
+    fn_accepts_runtime = "runtime" in inspect.signature(fn).parameters
     if inspect.iscoroutinefunction(fn):
-        async def _async_wrapper(state, *args, **kwargs):
+        async def _async_wrapper(state, runtime=None, *args, **kwargs):
             started = time.perf_counter()
             try:
-                out = await fn(state, *args, **kwargs)
+                if fn_accepts_runtime:
+                    out = await fn(state, runtime=runtime, *args, **kwargs)
+                else:
+                    out = await fn(state, *args, **kwargs)
                 ms = (time.perf_counter() - started) * 1000
                 record_stage(
                     stage="node",
@@ -162,10 +166,13 @@ def _instrument_node(name: str, fn):
                 raise
         return _async_wrapper
 
-    def _sync_wrapper(state, *args, **kwargs):
+    def _sync_wrapper(state, runtime=None, *args, **kwargs):
         started = time.perf_counter()
         try:
-            out = fn(state, *args, **kwargs)
+            if fn_accepts_runtime:
+                out = fn(state, runtime=runtime, *args, **kwargs)
+            else:
+                out = fn(state, *args, **kwargs)
             ms = (time.perf_counter() - started) * 1000
             record_stage(
                 stage="node",

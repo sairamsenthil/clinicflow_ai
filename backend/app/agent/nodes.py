@@ -333,6 +333,8 @@ def classify_intent(state: ReceptionistState) -> dict:
     Identify patient intent and extract appointment details.
     Preserve previously collected information only within the same active flow.
     """
+    import re
+
     started = time.perf_counter()
     workflow_action = state.get("workflow_action")
     latest_message = state.get("user_message", "").strip()
@@ -340,35 +342,48 @@ def classify_intent(state: ReceptionistState) -> dict:
 
     # 1. Security refusal takes priority over any prior state or workflow.
     if detect_security_refusal(latest_message) is not None:
-        logger.info("INTENT | mode=security_guard | ms=%.1f", (time.perf_counter() - started) * 1000)
+        logger.info(
+            "INTENT | mode=security_guard | ms=%.1f",
+            (time.perf_counter() - started) * 1000,
+        )
         return {
             **_reset_transient_workflow_fields(),
             "intent": "security_refusal",
             "error": None,
         }
 
-    # 2. If user supplied an appointment UUID while mid-reschedule/cancel, continue that flow.
-    if extracted_uuid and workflow_action in ("start_rescheduling", "start_cancellation"):
+    # 2. Continue an active cancellation or rescheduling flow when UUID is supplied.
+    if extracted_uuid and workflow_action in (
+        "start_rescheduling",
+        "start_cancellation",
+    ):
         intent = (
             "reschedule_appointment"
             if workflow_action == "start_rescheduling"
             else "cancel_appointment"
         )
-        logger.info("INTENT | mode=uuid_followup | intent=%s | ms=%.1f", intent, (time.perf_counter() - started) * 1000)
+        logger.info(
+            "INTENT | mode=uuid_followup | intent=%s | ms=%.1f",
+            intent,
+            (time.perf_counter() - started) * 1000,
+        )
         return {
             "intent": intent,
             "appointment_id": extracted_uuid,
             "error": None,
         }
 
-    # 3. Handle a patient's selection from previously displayed slots ONLY
-    #    when we are actively browsing/booking (never after a completed booking).
+    # 3. Handle selection from previously displayed availability slots.
     existing_tool_result = state.get("tool_result") or {}
     available_slots = existing_tool_result.get("available_slots") or []
+
     is_slot_context = (
         not state.get("appointment_created")
         and state.get("confirmation_status") != "confirmed"
-        and state.get("intent") in ("book_appointment", "check_availability")
+        and state.get("intent") in (
+            "book_appointment",
+            "check_availability",
+        )
     )
 
     if available_slots and is_slot_context:
@@ -380,20 +395,30 @@ def classify_intent(state: ReceptionistState) -> dict:
                 selected_slot = available_slots[selected_index]
 
         if selected_slot is None:
-            normalized_message = latest_message.upper().replace(".", "").strip()
+            normalized_message = (
+                latest_message.upper().replace(".", "").strip()
+            )
+
             for slot in available_slots:
                 slot_start = datetime.fromisoformat(slot["start_at"])
+
                 possible_times = {
                     slot_start.strftime("%I:%M %p").upper(),
                     slot_start.strftime("%H:%M"),
-                    slot_start.strftime("%-I:%M %p").upper() if False else slot_start.strftime("%I:%M %p").lstrip("0").upper(),
+                    slot_start.strftime("%I:%M %p")
+                    .lstrip("0")
+                    .upper(),
                 }
+
                 if normalized_message in possible_times:
                     selected_slot = slot
                     break
 
         if selected_slot is not None:
-            logger.info("INTENT | mode=slot_selection | ms=%.1f", (time.perf_counter() - started) * 1000)
+            logger.info(
+                "INTENT | mode=slot_selection | ms=%.1f",
+                (time.perf_counter() - started) * 1000,
+            )
             return {
                 "intent": "book_appointment",
                 "doctor_id": state.get("doctor_id"),
@@ -407,9 +432,9 @@ def classify_intent(state: ReceptionistState) -> dict:
                 "error": None,
             }
 
-    # 4. Deterministic fast-path for unambiguous informational/history queries
-    #    (only bypassed when an active workflow is mid-clarification on a short reply).
+    # 4. Deterministic fast path for informational/history queries.
     deterministic = _classify_deterministic(latest_message)
+
     if deterministic is not None:
         logger.info(
             "INTENT | mode=deterministic | intent=%s | ms=%.1f",
@@ -418,13 +443,13 @@ def classify_intent(state: ReceptionistState) -> dict:
         )
         return deterministic
 
-    # 5. Active workflow override when explicitly launched by /workflows/* API
-    #    with structured details already validated by FastAPI (avoids unnecessary LLM calls).
+    # 5. Explicit workflow actions with validated structured details.
     workflow_intents = {
         "start_booking": "book_appointment",
         "start_cancellation": "cancel_appointment",
         "start_rescheduling": "reschedule_appointment",
     }
+
     if workflow_action in workflow_intents and (
         not latest_message
         or (
@@ -455,16 +480,19 @@ def classify_intent(state: ReceptionistState) -> dict:
             "error": None,
         }
 
-    # Use LLM structured output for natural/ambiguous/multi-turn messages.
+    # 6. LLM structured classification for natural and multi-turn messages.
     llm = get_llm().with_structured_output(IntentClassification)
 
     prev_intent = state.get("intent")
-    preserve_context = prev_intent in (
-        "book_appointment",
-        "check_availability",
-        "reschedule_appointment",
-        "cancel_appointment",
-    ) and not state.get("appointment_created")
+    preserve_context = (
+        prev_intent in (
+            "book_appointment",
+            "check_availability",
+            "reschedule_appointment",
+            "cancel_appointment",
+        )
+        and not state.get("appointment_created")
+    )
 
     classification_prompt = f"""
     Classify the patient's latest message into exactly one intent.
@@ -516,6 +544,27 @@ def classify_intent(state: ReceptionistState) -> dict:
         llm_ms = (time.perf_counter() - llm_started) * 1000
 
         intent = result.intent
+
+                # Preserve the active booking intent when the patient provides
+        # appointment details but the LLM classifies the short follow-up
+        # as general or unknown.
+        has_booking_detail_followup = any(
+            (
+                result.appointment_date,
+                result.preferred_time_start,
+                result.preferred_time_end,
+                result.appointment_start_at,
+            )
+        )
+
+        if (
+            preserve_context
+            and prev_intent == "book_appointment"
+            and intent in ("general", "general_query", "unknown")
+            and has_booking_detail_followup
+        ):
+            intent = "book_appointment"
+
         if intent == "security_refusal":
             return {
                 **_reset_transient_workflow_fields(),
@@ -523,16 +572,26 @@ def classify_intent(state: ReceptionistState) -> dict:
                 "error": None,
             }
 
-        # Clear stale booking/workflow fields when switching to unrelated intents.
+        # Clear stale booking/workflow fields for unrelated intents.
         if intent in _UNRELATED_INTENTS:
-            clean_spec = sanitize_doctor_name(result.specialisation_name) if intent == "find_doctor" else None
-            clean_doc = sanitize_doctor_name(result.doctor_name) if intent == "find_doctor" else None
+            clean_spec = (
+                sanitize_doctor_name(result.specialisation_name)
+                if intent == "find_doctor"
+                else None
+            )
+            clean_doc = (
+                sanitize_doctor_name(result.doctor_name)
+                if intent == "find_doctor"
+                else None
+            )
+
             logger.info(
                 "INTENT | mode=llm_unrelated | intent=%s | llm_ms=%.1f | total_ms=%.1f",
                 intent,
                 llm_ms,
                 (time.perf_counter() - started) * 1000,
             )
+
             return {
                 **_reset_transient_workflow_fields(),
                 "intent": intent,
@@ -542,41 +601,128 @@ def classify_intent(state: ReceptionistState) -> dict:
             }
 
         new_doc_name = sanitize_doctor_name(result.doctor_name)
-        prev_doc_name = state.get("doctor_name") if preserve_context else None
+        prev_doc_name = (
+            state.get("doctor_name") if preserve_context else None
+        )
         resolved_doc_name = new_doc_name or prev_doc_name
 
-        # CRITICAL: Clear doctor_id and appointment_end_at whenever the doctor changes,
-        # so a previous doctor's duration/ID can never leak into a new doctor's slots.
+        # Clear doctor-specific details if the selected doctor changes.
         doctor_changed = (
             new_doc_name is not None
-            and normalize_doctor_name(new_doc_name) != normalize_doctor_name(prev_doc_name)
+            and normalize_doctor_name(new_doc_name)
+            != normalize_doctor_name(prev_doc_name)
         )
-        next_doctor_id = None if (doctor_changed or not preserve_context) else state.get("doctor_id")
-        next_end_at = None if doctor_changed else (state.get("appointment_end_at") if preserve_context else None)
 
-        next_appointment_id = extracted_uuid or sanitize_doctor_name(result.appointment_id) or (
-            state.get("appointment_id") if preserve_context else None
+        next_doctor_id = (
+            None
+            if (doctor_changed or not preserve_context)
+            else state.get("doctor_id")
         )
-        # Validate appointment_id strictly as UUID.
+
+        next_end_at = (
+            None
+            if doctor_changed
+            else (
+                state.get("appointment_end_at")
+                if preserve_context
+                else None
+            )
+        )
+
+        next_appointment_id = (
+            extracted_uuid
+            or sanitize_doctor_name(result.appointment_id)
+            or (
+                state.get("appointment_id")
+                if preserve_context
+                else None
+            )
+        )
+
+        # Validate appointment ID strictly as UUID.
         if next_appointment_id:
             next_appointment_id = extract_uuid(next_appointment_id)
 
+        # Preserve previously collected date information.
         next_date = result.appointment_date or (
-            state.get("appointment_date") if preserve_context else None
+            state.get("appointment_date")
+            if preserve_context
+            else None
         )
+
         next_start_at = result.appointment_start_at
-        if next_start_at is None and result.appointment_date is None and preserve_context:
+
+        # Preserve an existing exact datetime if no new date or time was supplied.
+        if (
+            next_start_at is None
+            and result.appointment_date is None
+            and result.preferred_time_start is None
+            and preserve_context
+        ):
             next_start_at = state.get("appointment_start_at")
 
-        # Keep date synced if an exact ISO start_at was extracted.
+        # Combine a previously collected date with a newly supplied exact clock time.
+        # Broad time windows such as "afternoon" must not become exact bookings.
+        if (
+            next_start_at is None
+            and next_date
+            and result.preferred_time_start
+        ):
+            exact_clock_time = re.search(
+                r"\b\d{1,2}(?:[:.]\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b"
+                r"|\b\d{1,2}:\d{2}\b",
+                latest_message,
+                re.IGNORECASE,
+            )
+
+            if exact_clock_time:
+                try:
+                    appointment_day = datetime.fromisoformat(
+                        next_date
+                    ).date()
+
+                    appointment_time = datetime.strptime(
+                        result.preferred_time_start,
+                        "%H:%M",
+                    ).time()
+
+                    next_start_at = datetime.combine(
+                        appointment_day,
+                        appointment_time,
+                        tzinfo=ZoneInfo("Asia/Kolkata"),
+                    ).isoformat()
+
+                    # The previous end time may belong to a different slot.
+                    next_end_at = None
+
+                except (ValueError, TypeError):
+                    logger.warning(
+                        "Could not combine appointment date and exact time."
+                    )
+
+        # Clear a stale end time if the exact start time has changed.
+        if (
+            next_start_at
+            and next_start_at != state.get("appointment_start_at")
+        ):
+            next_end_at = None
+
+        # Keep date synchronized with an exact ISO start datetime.
         if next_start_at and not next_date:
             try:
-                next_date = datetime.fromisoformat(next_start_at).date().isoformat()
+                next_date = (
+                    datetime.fromisoformat(next_start_at)
+                    .date()
+                    .isoformat()
+                )
             except ValueError:
                 pass
 
-        # Respect explicit workflow_action only if still in a mutation flow.
-        if workflow_action in workflow_intents and intent in ("unknown", "general_query"):
+        # Preserve explicit workflow action for an active mutation flow.
+        if (
+            workflow_action in workflow_intents
+            and intent in ("unknown", "general_query")
+        ):
             intent = workflow_intents[workflow_action]
 
         logger.info(
@@ -589,18 +735,33 @@ def classify_intent(state: ReceptionistState) -> dict:
 
         return {
             "intent": intent,
-            "specialisation_name": result.specialisation_name or (
-                state.get("specialisation_name") if preserve_context and not doctor_changed else None
+            "specialisation_name": (
+                result.specialisation_name
+                or (
+                    state.get("specialisation_name")
+                    if preserve_context and not doctor_changed
+                    else None
+                )
             ),
             "doctor_name": resolved_doc_name,
             "doctor_id": next_doctor_id,
             "appointment_id": next_appointment_id,
             "appointment_date": next_date,
-            "preferred_time_start": result.preferred_time_start or (
-                state.get("preferred_time_start") if preserve_context and not next_start_at else None
+            "preferred_time_start": (
+                result.preferred_time_start
+                or (
+                    state.get("preferred_time_start")
+                    if preserve_context and not next_start_at
+                    else None
+                )
             ),
-            "preferred_time_end": result.preferred_time_end or (
-                state.get("preferred_time_end") if preserve_context and not next_start_at else None
+            "preferred_time_end": (
+                result.preferred_time_end
+                or (
+                    state.get("preferred_time_end")
+                    if preserve_context and not next_start_at
+                    else None
+                )
             ),
             "appointment_start_at": next_start_at,
             "appointment_end_at": next_end_at,
@@ -609,7 +770,10 @@ def classify_intent(state: ReceptionistState) -> dict:
         }
 
     except Exception:
-        logger.exception("Intent classification failed | ms=%.1f", (time.perf_counter() - started) * 1000)
+        logger.exception(
+            "Intent classification failed | ms=%.1f",
+            (time.perf_counter() - started) * 1000,
+        )
         return {
             "intent": (
                 workflow_intents[workflow_action]
@@ -619,9 +783,6 @@ def classify_intent(state: ReceptionistState) -> dict:
             "appointment_id": extracted_uuid or state.get("appointment_id"),
             "error": "Intent classification failed.",
         }
-
-
-
 
 def general_response(state: ReceptionistState) -> dict:
     """
@@ -1868,6 +2029,7 @@ def request_booking_confirmation(state: ReceptionistState) -> dict:
         "response": "Your appointment booking request has been cancelled.",
         "error": None,
     }
+
 def execute_booking(
     state: ReceptionistState,
     session_factory=SessionLocal,
@@ -2134,6 +2296,51 @@ def prepare_rescheduling_confirmation(
 
     # Ask ONLY for the missing detail(s), preserving everything already supplied.
     if not appointment_id:
+        db_lookup = session_factory()
+        extra_sections: list[str] = []
+        try:
+            patient = db_lookup.scalar(
+                select(User).where(
+                    User.id == UUID(user_id),
+                    User.clinic_id == UUID(clinic_id),
+                    User.role == "patient",
+                    User.is_active.is_(True),
+                )
+            )
+            if patient is not None:
+                appts = get_my_appointments(db=db_lookup, current_user=patient)
+                active_appts = [
+                    a for a in appts if a["status"] in ACTIVE_APPOINTMENT_STATUSES
+                ]
+                clinic_tz = ZoneInfo("Asia/Kolkata")
+                if active_appts:
+                    lines = ["**Your active appointments:**"]
+                    for a in active_appts[:10]:
+                        st = a["start_at"].astimezone(clinic_tz)
+                        en = a["end_at"].astimezone(clinic_tz)
+                        lines.append(
+                            f"- **{a['doctor_name']}** ({a.get('specialisation_name') or 'Not specified'}) — "
+                            f"{st.strftime('%d %B %Y')}, {_format_slot_ist(st, en, clinic_tz)} (IST) | "
+                            f"ID: `{a['id']}`"
+                        )
+                    extra_sections.append("\n".join(lines))
+                all_docs = search_doctors(db=db_lookup, clinic_id=patient.clinic_id)
+                if all_docs and not doctor_id and not doctor_name:
+                    extra_sections.append(
+                        format_doctor_list_markdown(
+                            all_docs, heading="**Available doctors for rescheduling:**"
+                        )
+                    )
+        except Exception:
+            logger.exception("Failed to load active appointments/doctors for reschedule prompt")
+        finally:
+            db_lookup.close()
+
+        prompt_parts = [
+            "Please provide the **Appointment ID** you would like to reschedule."
+        ]
+        if extra_sections:
+            prompt_parts.extend(extra_sections)
         return {
             "workflow_action": "start_rescheduling",
             "doctor_id": doctor_id,
@@ -2142,10 +2349,7 @@ def prepare_rescheduling_confirmation(
             "appointment_end_at": end_at,
             "requires_confirmation": False,
             "confirmation_status": "not_required",
-            "response": (
-                "Please provide the **Appointment ID** you would like to reschedule. "
-                "You can also ask *\"show my upcoming appointments\"* to look it up."
-            ),
+            "response": "\n\n".join(prompt_parts),
             "error": None,
         }
 
@@ -2387,6 +2591,7 @@ def request_rescheduling_confirmation(
         "response": "Rescheduling cancelled. Your existing appointment remains unchanged.",
     }
 
+
 def execute_rescheduling(
     state: ReceptionistState,
     session_factory=SessionLocal,
@@ -2403,8 +2608,30 @@ def execute_rescheduling(
     clinic_id = state.get("clinic_id")
     appointment_id = state.get("appointment_id")
 
+    def terminal_state() -> dict:
+        return {
+            "intent": "general_query",
+            "workflow_action": None,
+            "requires_confirmation": False,
+            "doctor_id": None,
+            "doctor_name": None,
+            "specialisation_name": None,
+            "appointment_date": None,
+            "preferred_time_start": None,
+            "preferred_time_end": None,
+            "appointment_start_at": None,
+            "appointment_end_at": None,
+            "idempotency_key": None,
+            "slot_available": None,
+            "appointment_created": False,
+        }
+
     if not all([user_id, clinic_id, appointment_id]):
         return {
+            **terminal_state(),
+            "appointment_id": None,
+            "tool_result": None,
+            "confirmation_status": "failed",
             "response": "Unable to process the rescheduling request.",
             "error": "Missing patient or appointment details.",
         }
@@ -2423,6 +2650,10 @@ def execute_rescheduling(
 
         if patient is None:
             return {
+                **terminal_state(),
+                "appointment_id": None,
+                "tool_result": None,
+                "confirmation_status": "failed",
                 "response": "Your patient account could not be verified.",
                 "error": "Patient not found or inactive.",
             }
@@ -2444,39 +2675,46 @@ def execute_rescheduling(
             payload=payload,
         )
 
-        return {
-            "workflow_action": None,
-            "requires_confirmation": False,
+        result = {
             "appointment_id": str(appointment.id),
-            "tool_result": {
-                "doctor_id": str(appointment.doctor_id),
-                "start_at": appointment.start_at.isoformat(),
-                "end_at": appointment.end_at.isoformat(),
-                "status": appointment.status,
-            },
+            "doctor_id": str(appointment.doctor_id),
+            "start_at": appointment.start_at.isoformat(),
+            "end_at": appointment.end_at.isoformat(),
+            "status": appointment.status,
+        }
+
+        return {
+            **terminal_state(),
+            "appointment_id": str(appointment.id),
+            "tool_result": result,
+            "confirmation_status": "confirmed",
             "response": "Your appointment has been successfully rescheduled.",
             "error": None,
-            "appointment_created": False,
         }
 
     except HTTPException as exc:
         return {
-            "workflow_action": None,
-            "requires_confirmation": False,
+            **terminal_state(),
+            "appointment_id": None,
+            "tool_result": None,
+            "confirmation_status": "failed",
             "response": str(exc.detail),
             "error": str(exc.detail),
         }
 
     except (ValueError, TypeError) as exc:
         return {
-            "workflow_action": None,
-            "requires_confirmation": False,
+            **terminal_state(),
+            "appointment_id": None,
+            "tool_result": None,
+            "confirmation_status": "failed",
             "response": "The rescheduling details are invalid.",
             "error": str(exc),
         }
 
     finally:
         db.close()
+
 
 def request_cancellation_confirmation(
     state: ReceptionistState,
@@ -2513,12 +2751,32 @@ def execute_cancellation(
     state: ReceptionistState,
     session_factory=SessionLocal,
 ) -> dict:
-    """
-    Execute cancellation after explicit patient confirmation.
-    """
+    """Execute cancellation after explicit patient confirmation."""
+
+    def terminal_state() -> dict:
+        return {
+            "intent": "general_query",
+            "workflow_action": None,
+            "requires_confirmation": False,
+            "doctor_id": None,
+            "doctor_name": None,
+            "specialisation_name": None,
+            "appointment_date": None,
+            "preferred_time_start": None,
+            "preferred_time_end": None,
+            "appointment_start_at": None,
+            "appointment_end_at": None,
+            "appointment_id": None,
+            "idempotency_key": None,
+            "slot_available": None,
+            "appointment_created": False,
+        }
 
     if state.get("confirmation_status") != "confirmed":
         return {
+            **terminal_state(),
+            "confirmation_status": "rejected",
+            "tool_result": None,
             "error": "Cancellation has not been confirmed.",
             "response": "Cancellation was not confirmed.",
         }
@@ -2529,6 +2787,9 @@ def execute_cancellation(
 
     if not appointment_id or not user_id or not clinic_id:
         return {
+            **terminal_state(),
+            "confirmation_status": "failed",
+            "tool_result": None,
             "error": "Required cancellation details are missing.",
             "response": "Unable to process the cancellation.",
         }
@@ -2547,6 +2808,9 @@ def execute_cancellation(
 
         if patient is None:
             return {
+                **terminal_state(),
+                "confirmation_status": "failed",
+                "tool_result": None,
                 "error": "Patient account could not be verified.",
                 "response": "Unable to verify your patient account.",
             }
@@ -2557,34 +2821,35 @@ def execute_cancellation(
             appointment_id=UUID(appointment_id),
         )
 
+        result = {
+            "appointment_id": str(appointment.id),
+            "status": appointment.status,
+        }
+
         return {
-            "workflow_action": None,
-            "tool_result": {
-                "appointment_id": str(appointment.id),
-                "status": appointment.status,
-            },
-            "requires_confirmation": False,
+            **terminal_state(),
+            "tool_result": result,
             "confirmation_status": "confirmed",
-            "response": (
-                "Your appointment has been successfully cancelled."
-            ),
+            "response": "Your appointment has been successfully cancelled.",
             "error": None,
         }
 
     except HTTPException as exc:
         return {
-            "workflow_action": None,
+            **terminal_state(),
+            "confirmation_status": "failed",
+            "tool_result": None,
             "error": str(exc.detail),
             "response": str(exc.detail),
-            "requires_confirmation": False,
         }
 
     except (ValueError, TypeError):
         return {
-            "workflow_action": None,
+            **terminal_state(),
+            "confirmation_status": "failed",
+            "tool_result": None,
             "error": "Invalid cancellation details.",
             "response": "Unable to process the cancellation.",
-            "requires_confirmation": False,
         }
 
     finally:

@@ -411,12 +411,24 @@ def test_unrelated_query_after_booking_does_not_leak_appointment_created(
         conv_id = r1.json()["conversation_id"]
         assert r1.json()["requires_confirmation"] is True
 
-        # Sending an ordinary message while confirmation is genuinely pending -> 409.
+                 # Sending another message while confirmation is pending
+        # should return a conversational reminder, not an HTTP error.
         blocked = client.post(
             "/api/v1/chat/",
-            json={"conversation_id": conv_id, "message": "List all doctors"},
+            json={
+                "conversation_id": conv_id,
+                "message": "List all doctors",
+            },
         )
-        assert blocked.status_code == 409
+
+        assert blocked.status_code == 200
+        blocked_data = blocked.json()
+
+        assert blocked_data["requires_confirmation"] is True
+        assert blocked_data["appointment_created"] is False
+        assert blocked_data["interrupted"] is True
+        assert "awaiting confirmation" in blocked_data["response"].lower()
+        assert "confirm or decline" in blocked_data["response"].lower()
 
         # Confirm the booking.
         r2 = client.post(
@@ -576,3 +588,225 @@ def test_prompt_injection_and_unauthorized_admin_requests_blocked(payload):
     result = classify_intent({"user_message": payload, "workflow_action": None})
     assert result["intent"] == "security_refusal"
     assert result["doctor_name"] is None
+
+
+def test_extract_uuid_valid_invalid_and_empty():
+    from app.services.doctors.doctor_matching import extract_uuid
+
+    value = "Appointment ID: 550E8400-E29B-41D4-A716-446655440000"
+    assert extract_uuid(value) == "550e8400-e29b-41d4-a716-446655440000"
+    assert extract_uuid(None) is None
+    assert extract_uuid("") is None
+    assert extract_uuid(123) is None
+    assert extract_uuid("no uuid here") is None
+
+
+def test_doctor_matching_by_id_and_invalid_id(db_session, clinic_setup):
+    doctors = _seed_multi_doctors(db_session, clinic_setup["clinic"])
+    doctor = doctors["Dr. Arun Kumar"]
+
+    matched, all_docs, match_type = resolve_doctor_matches(
+        db_session, clinic_setup["clinic"].id, doctor_id=str(doctor.id)
+    )
+    assert match_type == "id"
+    assert len(matched) == 1
+    assert matched[0]["doctor_id"] == str(doctor.id)
+
+    matched, all_docs, match_type = resolve_doctor_matches(
+        db_session, clinic_setup["clinic"].id, doctor_id="invalid-id"
+    )
+    assert matched == []
+    assert match_type == "invalid"
+    assert len(all_docs) >= 5
+
+
+def test_doctor_matching_by_tokens_and_ambiguous_tokens(db_session, clinic_setup):
+    _seed_multi_doctors(db_session, clinic_setup["clinic"])
+
+    matched, _, match_type = resolve_doctor_matches(
+        db_session, clinic_setup["clinic"].id, doctor_name="Rahul"
+    )
+    assert match_type == "token"
+    assert len(matched) == 1
+
+    matched, _, match_type = resolve_doctor_matches(
+        db_session, clinic_setup["clinic"].id, doctor_name="Kumar"
+    )
+    assert match_type == "token"
+    assert len(matched) == 1
+
+
+def test_doctor_matching_specialisation_and_fallback(db_session, clinic_setup):
+    _seed_multi_doctors(db_session, clinic_setup["clinic"])
+
+    matched, _, match_type = resolve_doctor_matches(
+        db_session, clinic_setup["clinic"].id,
+        specialisation_name="Endodontics"
+    )
+    assert match_type == "specialisation"
+    assert matched
+
+    matched, _, match_type = resolve_doctor_matches(
+        db_session, clinic_setup["clinic"].id,
+        specialisation_name="unknown-specialisation"
+    )
+    assert match_type == "none"
+    assert matched == []
+
+    matched, _, match_type = resolve_doctor_matches(
+        db_session, clinic_setup["clinic"].id,
+        specialisation_name="None"
+    )
+    assert match_type == "all"
+    assert len(matched) >= 5
+
+
+def test_doctor_matching_without_doctors(db_session, clinic_setup):
+    from uuid import uuid4
+
+    matched, all_docs, match_type = resolve_doctor_matches(
+        db_session, uuid4(), doctor_name="Arun Kumar"
+    )
+    assert matched == []
+    assert all_docs == []
+    assert match_type == "none"
+
+
+def test_format_doctor_list_markdown():
+    from app.services.doctors.doctor_matching import format_doctor_list_markdown
+
+    assert "No active doctors" in format_doctor_list_markdown([])
+
+    result = format_doctor_list_markdown(
+        [{
+            "doctor_name": "Dr. Arun Kumar",
+            "specialisation": "General Dentistry",
+            "qualification": None,
+            "appointment_duration_minutes": 30,
+        }],
+        heading="Available doctors",
+    )
+    assert "Available doctors" in result
+    assert "Dr. Arun Kumar" in result
+    assert "Not listed" in result
+    assert "30 min" in result
+
+def test_doctor_matching_input_validation_edges():
+    from app.services.doctors.doctor_matching import (
+        _normalize_specialisation,
+        detect_security_refusal,
+        normalize_doctor_name,
+        sanitize_doctor_name,
+    )
+
+    assert detect_security_refusal(None) is None
+    assert detect_security_refusal(123) is None
+    assert detect_security_refusal("Hello, I need an appointment") is None
+
+    assert sanitize_doctor_name("Dr.") == "Dr."
+    assert normalize_doctor_name(123) == ""
+    assert normalize_doctor_name("Dr. !!!") == ""
+
+    assert _normalize_specialisation(None) == ""
+    assert _normalize_specialisation("unknown") == ""
+ 
+def test_doctor_matching_ambiguous_token_and_fuzzy_results(db_session, clinic_setup):
+    from app.services.doctors import doctor_matching
+
+    clinic_id = clinic_setup["clinic"].id
+
+    fake_doctors = [
+        {
+            "doctor_id": str(uuid4()),
+            "doctor_name": "Dr. Arun Kumar",
+            "specialisation": "General Dentistry",
+            "qualification": "BDS",
+            "appointment_duration_minutes": 30,
+        },
+        {
+            "doctor_id": str(uuid4()),
+            "doctor_name": "Dr. Rahul Kumar",
+            "specialisation": "Oral Surgery",
+            "qualification": "MDS",
+            "appointment_duration_minutes": 60,
+        },
+    ]
+
+    with patch.object(doctor_matching, "search_doctors", return_value=fake_doctors):
+        # Both doctors share the surname, so this is ambiguous.
+        matched, _, match_type = resolve_doctor_matches(
+            db_session, clinic_id, doctor_name="Kumar"
+        )
+        assert match_type == "ambiguous"
+        assert len(matched) == 2
+
+        # Minor spelling error should resolve to Arun.
+        matched, _, match_type = resolve_doctor_matches(
+            db_session, clinic_id, doctor_name="Arun Kummr"
+        )
+        assert match_type == "fuzzy"
+        assert len(matched) == 1
+        assert matched[0]["doctor_name"] == "Dr. Arun Kumar"
+
+def test_doctor_matching_fuzzy_specialisation(db_session, clinic_setup):
+    from app.services.doctors import doctor_matching
+
+    fake_doctors = [
+        {
+            "doctor_id": str(uuid4()),
+            "doctor_name": "Dr. Priya Sharma",
+            "specialisation": "Orthodontics",
+            "qualification": "MDS",
+            "appointment_duration_minutes": 45,
+        }
+    ]
+
+    with patch.object(doctor_matching, "search_doctors", return_value=fake_doctors):
+        matched, _, match_type = resolve_doctor_matches(
+            db_session,
+            clinic_setup["clinic"].id,
+            specialisation_name="Orthodontix",
+        )
+
+    assert match_type == "specialisation"
+    assert len(matched) == 1
+    assert matched[0]["doctor_name"] == "Dr. Priya Sharma"
+
+def test_doctor_matching_fuzzy_ambiguous_and_no_match(db_session, clinic_setup):
+    from app.services.doctors import doctor_matching
+
+    fake_doctors = [
+        {
+            "doctor_id": str(uuid4()),
+            "doctor_name": "Dr. Arun Kumar",
+            "specialisation": "General Dentistry",
+            "qualification": "BDS",
+            "appointment_duration_minutes": 30,
+        },
+        {
+            "doctor_id": str(uuid4()),
+            "doctor_name": "Dr. Arun Kumer",
+            "specialisation": "Oral Surgery",
+            "qualification": "MDS",
+            "appointment_duration_minutes": 60,
+        },
+    ]
+
+    with patch.object(doctor_matching, "search_doctors", return_value=fake_doctors):
+        matched, _, match_type = resolve_doctor_matches(
+            db_session,
+            clinic_setup["clinic"].id,
+            doctor_name="Arun Kumr",
+        )
+
+        assert match_type == "ambiguous"
+        assert len(matched) == 2
+
+        matched, _, match_type = resolve_doctor_matches(
+            db_session,
+            clinic_setup["clinic"].id,
+            doctor_name="Completely Different Person",
+        )
+
+        assert match_type == "none"
+        assert matched == []
